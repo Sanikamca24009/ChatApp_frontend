@@ -56,11 +56,54 @@ export function formatChatTime(date) {
   return d.toLocaleDateString([], { day: '2-digit', month: '2-digit', year: '2-digit' });
 }
 
+export function formatFileSize(bytes) {
+  if (!bytes || isNaN(bytes)) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function getDocumentIcon(fileName = "") {
+  const ext = (fileName.split('.').pop() || "").toLowerCase();
+  switch (ext) {
+    case 'pdf': return '📕';
+    case 'doc':
+    case 'docx': return '📘';
+    case 'xls':
+    case 'xlsx': return '📗';
+    case 'ppt':
+    case 'pptx': return '📙';
+    case 'zip': return '🗜️';
+    case 'txt': return '📄';
+    default: return '📜';
+  }
+}
+
+export function formatVoiceDuration(seconds) {
+  if (!seconds || isNaN(seconds) || seconds < 0) return '0:00';
+  const totalSec = Math.round(seconds);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+}
+
 export function formatMessagePreview(msg, myId, isGroup = false) {
   if (!msg) return "";
 
   const isMine = msg.senderId === myId;
-  const content = msg.image ? (msg.text ? `📷 ${msg.text}` : "📷 Photo") : (msg.text || "");
+  let content = msg.text || "";
+
+  if (msg.messageType === 'audio') {
+    content = `🎤 Voice message (${formatVoiceDuration(msg.duration || 0)})`;
+  } else if (msg.messageType === 'image' || msg.image) {
+    content = msg.text ? `📷 ${msg.text}` : "📷 Photo";
+  } else if (msg.messageType === 'video') {
+    content = msg.text ? `🎥 ${msg.text}` : "🎥 Video";
+  } else if (msg.messageType === 'document') {
+    content = `📄 ${msg.fileName || "Document"}`;
+  } else if (msg.statusReply && msg.statusReply.statusId) {
+    content = msg.text ? `📜 ${msg.text}` : "📜 Status reply";
+  }
 
   if (isMine) {
     return `You: ${content}`;
@@ -76,16 +119,18 @@ export function formatMessagePreview(msg, myId, isGroup = false) {
 
 export function formatCrewTyping(typingList) {
   if (!typingList || typingList.length === 0) return null;
+  const isRecording = typingList.some(u => u.action === 'recording');
+  const actionWord = isRecording ? "recording a voice message..." : "typing...";
   if (typingList.length === 1) {
     const name = typingList[0].name?.trim().split(" ")[0] || "Pirate";
-    return `${name} is typing...`;
+    return isRecording ? `${name} is recording a voice message...` : `${name} is typing...`;
   }
   if (typingList.length === 2) {
     const name1 = typingList[0].name?.trim().split(" ")[0] || "Pirate";
     const name2 = typingList[1].name?.trim().split(" ")[0] || "Pirate";
-    return `${name1} and ${name2} are typing...`;
+    return `${name1} and ${name2} are ${actionWord}`;
   }
-  return `${typingList.length} pirates are typing...`;
+  return `${typingList.length} pirates are ${actionWord}`;
 }
 
 export function formatDateSeparator(date) {
@@ -110,8 +155,9 @@ export function formatDateSeparator(date) {
   if (isYesterday) return "Yesterday";
 
   // Formatted like "12 Oct 2026"
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const day = d.getDate();
-  const month = d.toLocaleDateString("en-GB", { month: "short" });
+  const month = MONTHS[d.getMonth()];
   const year = d.getFullYear();
   return `${day} ${month} ${year}`;
 }
@@ -126,4 +172,73 @@ export function isDifferentCalendarDay(dateA, dateB) {
     a.getMonth() !== b.getMonth() ||
     a.getDate() !== b.getDate()
   );
+}
+
+// ── Emoji-Only Detection & Character Animation Mapping ──
+const EMOJI_TEST_REGEX = /^[\s\p{Extended_Pictographic}\uFE0F\uFE0E\u200D\u{1F3FB}-\u{1F3FF}\u{1F1E6}-\u{1F1FF}]+$/u;
+const graphemeSegmenter = typeof Intl !== 'undefined' && Intl.Segmenter
+  ? new Intl.Segmenter('en', { granularity: 'grapheme' })
+  : null;
+
+export function getEmojiOnlyMeta(text) {
+  if (!text || typeof text !== 'string') {
+    return { isEmojiOnly: false, count: 0, emojis: [] };
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { isEmojiOnly: false, count: 0, emojis: [] };
+  }
+  if (!EMOJI_TEST_REGEX.test(trimmed)) {
+    return { isEmojiOnly: false, count: 0, emojis: [] };
+  }
+  // Must contain at least one actual pictographic glyph
+  if (!/\p{Extended_Pictographic}/u.test(trimmed)) {
+    return { isEmojiOnly: false, count: 0, emojis: [] };
+  }
+
+  const emojis = graphemeSegmenter
+    ? [...graphemeSegmenter.segment(trimmed)].map(s => s.segment).filter(s => s.trim().length > 0)
+    : [trimmed];
+
+  return {
+    isEmojiOnly: true,
+    count: emojis.length,
+    emojis
+  };
+}
+
+export function getEmojiAnimationClass(emojiText) {
+  if (!emojiText) return 'gl-anim-pop';
+
+  // Heartbeat: ❤️ 💕 💖 💗 💓 💘 💝 💟 💌
+  if (/[\u2764\u{1F495}\u{1F496}\u{1F497}\u{1F498}\u{1F499}\u{1F49A}\u{1F49B}\u{1F49C}\u{1F49D}\u{1F49E}\u{1F49F}\u{1F5A4}\u{1FA75}\u{1FA76}\u{1FA77}]/u.test(emojiText)) {
+    return 'gl-anim-heartbeat';
+  }
+  // Laugh / Playful shake: 😂 🤣 😆 😹 😜 🤪
+  if (/[\u{1F602}\u{1F923}\u{1F606}\u{1F639}\u{1F61C}\u{1F92A}]/u.test(emojiText)) {
+    return 'gl-anim-shake';
+  }
+  // Smile / Gentle bounce: 😀 😁 😊 😃 😄 😺 😸 ☺️ 🙂
+  if (/[\u{1F600}\u{1F601}\u{1F60A}\u{1F603}\u{1F604}\u{1F63A}\u{1F638}\u263A\u{1F642}]/u.test(emojiText)) {
+    return 'gl-anim-bounce';
+  }
+  // Love / Pulse: 😍 🥰 😘 😻 😚 😙
+  if (/[\u{1F60D}\u{1F970}\u{1F618}\u{1F63B}\u{1F61A}\u{1F619}]/u.test(emojiText)) {
+    return 'gl-anim-pulse';
+  }
+  // Sad / Downward wobble: 😢 😭 🥺 🥹 😿 😞 😔 🙁 ☹️ 😥 😓
+  if (/[\u{1F622}\u{1F62D}\u{1F97A}\u{1F979}\u{1F63F}\u{1F61E}\u{1F614}\u{1F641}\u2639\u{1F625}\u{1F613}]/u.test(emojiText)) {
+    return 'gl-anim-wobble';
+  }
+  // Gasp / Pop: 😮 😲 🤯 😱 🙀 😳 😯 🥱
+  if (/[\u{1F62E}\u{1F632}\u{1F92F}\u{1F631}\u{1F640}\u{1F633}\u{1F62F}\u{1F971}]/u.test(emojiText)) {
+    return 'gl-anim-gasp';
+  }
+  // Thumbs up / Hand gestures: 👍 👏 🙌 🤝 ✌️ 👊 🤙 ✋ 👌
+  if (/[\u{1F44D}\u{1F44F}\u{1F64C}\u{1F91D}\u270C\u{1F44A}\u{1F919}\u270B\u{1F44C}]/u.test(emojiText)) {
+    return 'gl-anim-pop';
+  }
+
+  // Default pop/bounce for others
+  return 'gl-anim-pop';
 }

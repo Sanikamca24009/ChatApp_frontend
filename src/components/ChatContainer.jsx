@@ -1,11 +1,32 @@
-import React, { useContext, useEffect, useRef, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState, useMemo, useCallback, lazy, Suspense } from 'react';
 import assets from '../assets/assets';
-import { formatMessageTime, formatPresence, formatCrewTyping, formatDateSeparator, isDifferentCalendarDay } from '../lib/utils';
+import { formatMessageTime, formatPresence, formatCrewTyping, formatDateSeparator, isDifferentCalendarDay, formatFileSize, getDocumentIcon, getEmojiOnlyMeta, getEmojiAnimationClass } from '../lib/utils';
 import { ChatContext } from '../../context/ChatContext';
 import { AuthContext } from '../../context/AuthContext';
 import { CallContext } from '../../context/CallContext';
 import toast from 'react-hot-toast';
-import EmojiPicker, { Theme } from 'emoji-picker-react';
+const Theme = { DARK: 'dark', LIGHT: 'light', AUTO: 'auto' };
+const EmojiStyle = { NATIVE: 'native', APPLE: 'apple', TWITTER: 'twitter', GOOGLE: 'google', FACEBOOK: 'facebook' };
+const EmojiPicker = lazy(() => import('emoji-picker-react'));
+const MediaPreviewModal = lazy(() => import('./MediaPreviewModal').then(m => ({ default: m.MediaPreviewModal })));
+const MediaViewerModal = lazy(() => import('./MediaViewerModal').then(m => ({ default: m.MediaViewerModal })));
+const BlockConfirmModal = lazy(() => import('./BlockConfirmModal').then(m => ({ default: m.BlockConfirmModal })));
+const ReportModal = lazy(() => import('./ReportModal').then(m => ({ default: m.ReportModal })));
+import VoiceMessageBubble, { stopAllVoiceNotes } from './VoiceMessageBubble';
+import {
+  isSecureRecordingContext,
+  getSupportedAudioMimeType,
+  formatVoiceDuration,
+  generateWaveformFromBlob,
+} from '../lib/audioRecorder';
+import { uploadFileDirectlyToCloudinary } from '../lib/mediaUploader';
+
+/* ── Paperclip / Attachment SVG ── */
+const PaperclipSVG = () => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#2C1810" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+  </svg>
+);
 
 /* ── Smiley / Emoji SVG ── */
 const SmileySVG = () => (
@@ -160,17 +181,89 @@ const HelmControlButton = ({ id, label, onClick, children }) => (
   </div>
 );
 
-const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
-  const { messages, setMessages, selectedUser, setSelectedUser, sendMessage, getMessages, chatThemes, typingUsers, sendTyping, users, crews, setLastMessages, getUsers, getCrews } = useContext(ChatContext);
+const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => {
+  const {
+    messages, setMessages, selectedUser, setSelectedUser, sendMessage, getMessages,
+    chatThemes, chatThemeFit, defaultChatTheme, typingUsers, sendTyping, stopTyping,
+    users, crews, setLastMessages, getUsers, getCrews, hasMoreMessages, setHasMoreMessages,
+    isLoadingOlder, loadMessagesAround, unreadMentions, firstUnreadMention,
+    blockedUsers, blockUser, unblockUser,
+    searchInChat, targetJumpMessageId, setTargetJumpMessageId,
+    starMessage, unstarMessage, disappearingSettings, getDisappearingSetting,
+    retrySendMessage, deleteFailedMessage
+  } = useContext(ChatContext);
   const { authUser, onlineUsers, axios } = useContext(AuthContext);
   const { initiateCall } = useContext(CallContext);
   const messagesContainerRef = useRef(null);
   const inputRef = useRef(null);
   const [input, setInput] = useState('');
   const [replyingTo, setReplyingTo] = useState(null);
+
+  // In-Chat Message Search State
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const [inChatSearchQuery, setInChatSearchQuery] = useState('');
+  const [inChatSearchResults, setInChatSearchResults] = useState([]);
+  const [inChatSearchTotal, setInChatSearchTotal] = useState(0);
+  const [inChatSearchIndex, setInChatSearchIndex] = useState(0);
+  const [isInChatSearching, setIsInChatSearching] = useState(false);
+  const [inChatSearchError, setInChatSearchError] = useState(null);
+  const inChatSearchInputRef = useRef(null);
+  const searchAbortCtrlRef = useRef(null);
+  const searchDebounceTimerRef = useRef(null);
   const [highlightedMsgId, setHighlightedMsgId] = useState(null);
   const [activeMenuMsgId, setActiveMenuMsgId] = useState(null);
+  const [menuPosition, setMenuPosition] = useState('below');
+  const [confirmBlockUser, setConfirmBlockUser] = useState(null);
+  const [reportTarget, setReportTarget] = useState(null); // { targetUser, messageId }
   const touchTimerRef = useRef(null);
+  const chipTouchTimerRef = useRef(null);
+
+  const isBlockedByMe = Boolean(
+    !selectedUser?.isGroup &&
+    blockedUsers?.some(b => (b._id === selectedUser?._id || b.blockedId === selectedUser?._id))
+  );
+
+  // Fetch disappearing settings for active conversation
+  useEffect(() => {
+    if (selectedUser?._id && typeof getDisappearingSetting === 'function') {
+      getDisappearingSetting(selectedUser._id);
+    }
+  }, [selectedUser?._id, getDisappearingSetting]);
+
+  const currentDisappearingSecs = selectedUser ? (disappearingSettings?.[selectedUser._id] || 0) : 0;
+  const formatDisappearingTooltip = (secs) => {
+    let dur = `${secs} seconds`;
+    if (secs === 30) dur = "30 seconds";
+    else if (secs === 86400) dur = "24 hours";
+    else if (secs === 604800) dur = "7 days";
+    else if (secs === 7776000) dur = "90 days";
+    return `Disappearing messages are on. New messages disappear after ${dur}.`;
+  };
+
+  const handleToggleStar = async (msg) => {
+    if (!msg?._id) return;
+    if (msg.isStarred) {
+      await unstarMessage(msg._id);
+    } else {
+      await starMessage(msg._id);
+    }
+  };
+
+  // Mention Autocomplete State
+  const [mentionQuery, setMentionQuery] = useState('');
+  const [showMentionDropdown, setShowMentionDropdown] = useState(false);
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
+  const [mentionStartIndex, setMentionStartIndex] = useState(-1);
+  const [trackedMentions, setTrackedMentions] = useState([]); // array of { id, name }
+
+  // Message Info Modal State (PART B)
+  const [messageInfoModalMsg, setMessageInfoModalMsg] = useState(null);
+  const [messageInfoData, setMessageInfoData] = useState(null);
+  const [isLoadingInfo, setIsLoadingInfo] = useState(false);
+
+  // Mobile Header Dropdown State
+  const [showHeaderMenu, setShowHeaderMenu] = useState(false);
+  const headerMenuRef = useRef(null);
 
   // Floating Scroll-To-Bottom State & Unread Counter
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -179,11 +272,14 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
   const prevMessagesLengthRef = useRef(messages.length);
   const activeChatIdRef = useRef(selectedUser?._id);
   const isInitialLoadRef = useRef(true);
+  const lastMessageIdRef = useRef(null);
+  const loadingOlderRef = useRef(false);
 
   // Emoji Picker State & Popover Refs
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const emojiPickerRef = useRef(null);
   const emojiBtnRef = useRef(null);
+  const cursorPositionRef = useRef({ start: 0, end: 0 });
 
   // Edit & Delete State
   const [editingMsg, setEditingMsg] = useState(null);
@@ -197,10 +293,108 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
   const [isForwarding, setIsForwarding] = useState(false);
   const [activeReactionPopup, setActiveReactionPopup] = useState(null);
 
+  // Emoji-only Message Tap Animation State & Handler
+  const [animatingEmojis, setAnimatingEmojis] = useState({});
+
+  const handleEmojiTapAnimate = useCallback((e, animKey, animClass) => {
+    e.stopPropagation();
+    setAnimatingEmojis((prev) => ({
+      ...prev,
+      [animKey]: {
+        animClass,
+        timestamp: Date.now(),
+      },
+    }));
+  }, []);
+
+  // Media Attachment, Preview & Viewer States
+  const [showAttachMenu, setShowAttachMenu] = useState(false);
+  const [previewFiles, setPreviewFiles] = useState([]);
+  const [isPreviewModalOpen, setIsPreviewModalOpen] = useState(false);
+  const [viewerState, setViewerState] = useState({ isOpen: false, initialIndex: 0 });
+
+  // Handle live message expiration: close media viewer and stop voice notes
+  useEffect(() => {
+    const handleExpired = (e) => {
+      const expiredIds = e.detail?.expiredIds || [];
+      if (viewerState.isOpen && expiredIds.includes(messages[viewerState.initialIndex]?._id)) {
+        setViewerState(prev => ({ ...prev, isOpen: false }));
+        toast("Viewing message has disappeared", { icon: "⏱️" });
+      }
+      stopAllVoiceNotes();
+    };
+    window.addEventListener("strawchat:messagesExpired", handleExpired);
+    return () => window.removeEventListener("strawchat:messagesExpired", handleExpired);
+  }, [viewerState, messages]);
+  const photoVideoInputRef = useRef(null);
+  const documentInputRef = useRef(null);
+  const attachMenuRef = useRef(null);
+
+  // Voice Recording States & Refs
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [isSlideCancelling, setIsSlideCancelling] = useState(false);
+  const [isUploadingAudio, setIsUploadingAudio] = useState(false);
+  const mediaRecorderRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const recordingTimerRef = useRef(null);
+  const recordingStartTimeRef = useRef(0);
+  const cancelledRef = useRef(false);
+  const touchStartXRef = useRef(0);
+
+  // Close attach menu on outside click
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (
+        showAttachMenu &&
+        attachMenuRef.current &&
+        !attachMenuRef.current.contains(e.target)
+      ) {
+        setShowAttachMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [showAttachMenu]);
+
+  // Load older messages for pagination when scrolling up
+  const loadOlderMessages = async () => {
+    if (!hasMoreMessages || isLoadingOlder || loadingOlderRef.current || messages.length === 0) return;
+    const container = messagesContainerRef.current;
+    if (!container) return;
+
+    const oldestMsg = messages[0];
+    if (!oldestMsg?._id) return;
+
+    loadingOlderRef.current = true;
+    const previousScrollHeight = container.scrollHeight;
+    const previousScrollTop = container.scrollTop;
+
+    try {
+      await getMessages(selectedUser._id, oldestMsg._id);
+    } finally {
+      loadingOlderRef.current = false;
+      // Preserve scroll position exactly (no jump)
+      requestAnimationFrame(() => {
+        if (messagesContainerRef.current) {
+          const newScrollHeight = messagesContainerRef.current.scrollHeight;
+          const diff = newScrollHeight - previousScrollHeight;
+          messagesContainerRef.current.scrollTop = previousScrollTop + diff;
+        }
+      });
+    }
+  };
+
   // Scroll event listener for messages container
   const handleScroll = () => {
     const container = messagesContainerRef.current;
     if (!container) return;
+
+    // Check if scrolled near the top (within 150px) to load older messages
+    if (container.scrollTop <= 150 && hasMoreMessages && !isLoadingOlder && !loadingOlderRef.current && messages.length > 0) {
+      loadOlderMessages();
+    }
 
     const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
     const isNearBottom = distanceFromBottom <= 100;
@@ -212,7 +406,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
     } else if (isNearBottom) {
       setShowScrollBottom(false);
       setUnreadCount(0);
-    } else if (unreadCount === 0 && distanceFromBottom <= 250) {
+    } else if (unreadCount === 0) {
       setShowScrollBottom(false);
     }
   };
@@ -236,13 +430,17 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
 
     const inputEl = inputRef.current;
     if (inputEl) {
-      const start = inputEl.selectionStart ?? input.length;
-      const end = inputEl.selectionEnd ?? input.length;
+      const hasValidSelection = typeof inputEl.selectionStart === 'number' && inputEl.selectionStart >= 0;
+      const start = hasValidSelection ? inputEl.selectionStart : (cursorPositionRef.current.start ?? input.length);
+      const end = hasValidSelection ? inputEl.selectionEnd : (cursorPositionRef.current.end ?? input.length);
+
       const updated = input.substring(0, start) + emoji + input.substring(end);
       setInput(updated);
       sendTyping();
 
       const nextCursor = start + emoji.length;
+      cursorPositionRef.current = { start: nextCursor, end: nextCursor };
+
       requestAnimationFrame(() => {
         inputEl.focus();
         inputEl.setSelectionRange(nextCursor, nextCursor);
@@ -271,11 +469,335 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
   }, [showEmojiPicker]);
 
 
-  const activeChatTheme = (selectedUser && chatThemes[selectedUser._id]) || null;
+  const customTheme = selectedUser && chatThemes[selectedUser._id];
+  const activeChatTheme = (customTheme && customTheme !== '/chat_theme/chopper.jpg')
+    ? customTheme
+    : (defaultChatTheme && defaultChatTheme !== '/chat_theme/chopper.jpg' ? defaultChatTheme : '/parchment_texture.jpg');
+
+  // Mention autocomplete trigger check
+  const checkMentionTrigger = (text, cursorPos) => {
+    if (!selectedUser?.isGroup) {
+      setShowMentionDropdown(false);
+      return;
+    }
+    const textBefore = text.slice(0, cursorPos);
+    const match = /(?:^|\s)@([^\s@]*)$/.exec(textBefore);
+    if (match) {
+      const query = match[1];
+      const atIndex = match.index + (match[0].startsWith(' ') ? 1 : 0);
+      setMentionQuery(query);
+      setMentionStartIndex(atIndex);
+      setShowMentionDropdown(true);
+      setMentionActiveIndex(0);
+    } else {
+      setShowMentionDropdown(false);
+      setMentionQuery('');
+      setMentionStartIndex(-1);
+    }
+  };
+
+  const mentionCandidates = useMemo(() => {
+    if (!selectedUser?.isGroup || !showMentionDropdown) return [];
+
+    const isCaptain = selectedUser.captain?._id === authUser?._id || selectedUser.captain === authUser?._id;
+    const currentMember = (selectedUser.members || []).find(m => (m._id || m) === authUser?._id);
+    const isFirstMate = currentMember?.role === 'First Mate';
+    const canMentionEveryone = isCaptain || isFirstMate;
+
+    const list = [];
+    const q = (mentionQuery || '').toLowerCase();
+
+    if (canMentionEveryone && 'everyone'.includes(q)) {
+      list.push({
+        _id: 'everyone',
+        isEveryone: true,
+        fullName: 'everyone',
+        role: 'All Crew',
+        avatar: '📢',
+      });
+    }
+
+    const membersMap = new Map();
+    if (selectedUser.captain && selectedUser.captain._id) {
+      membersMap.set(selectedUser.captain._id.toString(), {
+        _id: selectedUser.captain._id,
+        fullName: selectedUser.captain.fullName || 'Captain',
+        profilePic: selectedUser.captain.profilePic,
+        role: 'Captain',
+      });
+    }
+    (selectedUser.members || []).forEach(m => {
+      if (m && m._id) {
+        membersMap.set(m._id.toString(), {
+          _id: m._id,
+          fullName: m.fullName || 'Crewmate',
+          profilePic: m.profilePic,
+          role: m.role || 'Crewmate',
+        });
+      }
+    });
+
+    Array.from(membersMap.values()).forEach(m => {
+      if (!q || m.fullName.toLowerCase().includes(q)) {
+        list.push(m);
+      }
+    });
+
+    return list;
+  }, [selectedUser, showMentionDropdown, mentionQuery, authUser?._id]);
+
+  const handleSelectMention = (candidate) => {
+    if (!candidate) return;
+    const insertName = candidate.isEveryone ? 'everyone' : candidate.fullName;
+    const startIdx = mentionStartIndex >= 0 ? mentionStartIndex : 0;
+    const before = input.slice(0, startIdx);
+    const after = input.slice(startIdx + 1 + mentionQuery.length);
+    const nextInput = `${before}@${insertName} ${after}`;
+
+    setInput(nextInput);
+    setShowMentionDropdown(false);
+    setMentionQuery('');
+    setMentionStartIndex(-1);
+
+    if (!candidate.isEveryone) {
+      setTrackedMentions(prev => {
+        if (prev.some(t => t.id === candidate._id)) return prev;
+        return [...prev, { id: candidate._id, name: candidate.fullName }];
+      });
+    }
+
+    const newCursor = (before + `@${insertName} `).length;
+    setTimeout(() => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+        inputRef.current.setSelectionRange(newCursor, newCursor);
+      }
+    }, 20);
+  };
+
+  const handleInputKeyDown = (e) => {
+    if (showMentionDropdown && mentionCandidates.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionActiveIndex(prev => (prev + 1) % mentionCandidates.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionActiveIndex(prev => (prev - 1 + mentionCandidates.length) % mentionCandidates.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        handleSelectMention(mentionCandidates[mentionActiveIndex]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowMentionDropdown(false);
+        return;
+      }
+    }
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSendMessage(e);
+    }
+  };
+
+  const extractMentionsFromText = (text) => {
+    if (!selectedUser?.isGroup || !text) {
+      return { mentions: [], isEveryoneMention: false };
+    }
+
+    const mentionsSet = new Set();
+    let isEveryone = false;
+
+    if (/(?:^|\s)@everyone(?=$|\s|[.,!?;:])/i.test(text)) {
+      isEveryone = true;
+    }
+
+    const crewMembers = [];
+    if (selectedUser.captain && selectedUser.captain._id) {
+      crewMembers.push(selectedUser.captain);
+    }
+    (selectedUser.members || []).forEach(m => {
+      if (m && m._id) crewMembers.push(m);
+    });
+
+    crewMembers.forEach(member => {
+      const escaped = member.fullName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(?:^|\\s)@${escaped}(?=$|\\s|[.,!?;:])`, 'i');
+      if (regex.test(text)) {
+        mentionsSet.add(member._id.toString());
+      }
+    });
+
+    trackedMentions.forEach(tm => {
+      const escaped = tm.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(?:^|\\s)@${escaped}(?=$|\\s|[.,!?;:])`, 'i');
+      if (regex.test(text)) {
+        mentionsSet.add(tm.id.toString());
+      }
+    });
+
+    return {
+      mentions: Array.from(mentionsSet),
+      isEveryoneMention: isEveryone,
+    };
+  };
+
+  const renderHighlightedText = (text, query, isCurrentMatchMsg) => {
+    if (!text || typeof text !== 'string') return text;
+    if (!isSearchOpen || !query || query.trim().length < 2) return text;
+
+    const trimmed = query.trim();
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`(${escaped})`, 'gi');
+    const parts = text.split(regex);
+    if (parts.length <= 1) return text;
+
+    return parts.map((part, i) => {
+      if (regex.test(part)) {
+        regex.lastIndex = 0;
+        return (
+          <mark
+            key={i}
+            className={isCurrentMatchMsg ? 'gl-search-highlight-active' : 'gl-search-highlight'}
+          >
+            {part}
+          </mark>
+        );
+      }
+      return part;
+    });
+  };
+
+  const renderMessageContent = (msg) => {
+    if (!msg || !msg.text) return null;
+    const text = msg.text;
+    const isCurrentMatchMsg = Boolean(
+      inChatSearchResults.length > 0 &&
+      inChatSearchResults[inChatSearchIndex]?._id === msg._id
+    );
+
+    if (!selectedUser?.isGroup || ((!msg.mentions || msg.mentions.length === 0) && !msg.isEveryoneMention)) {
+      return renderHighlightedText(text, inChatSearchQuery, isCurrentMatchMsg);
+    }
+
+    const membersMap = new Map();
+    if (selectedUser.captain && selectedUser.captain._id) {
+      membersMap.set(selectedUser.captain._id.toString(), selectedUser.captain.fullName);
+    }
+    (selectedUser.members || []).forEach(m => {
+      if (m && m._id) membersMap.set(m._id.toString(), m.fullName);
+    });
+
+    const targets = [];
+    if (msg.isEveryoneMention) {
+      targets.push({
+        key: 'everyone',
+        name: 'everyone',
+        isMe: true,
+        isEveryone: true,
+      });
+    }
+
+    (msg.mentions || []).forEach(uid => {
+      const uidStr = uid?._id ? uid._id.toString() : uid.toString();
+      const memberName = membersMap.get(uidStr);
+      if (memberName) {
+        targets.push({
+          key: uidStr,
+          name: memberName,
+          isMe: uidStr === authUser?._id,
+          isEveryone: false,
+        });
+      }
+    });
+
+    if (targets.length === 0) {
+      return renderHighlightedText(text, inChatSearchQuery, isCurrentMatchMsg);
+    }
+
+    targets.sort((a, b) => b.name.length - a.name.length);
+    const pattern = `(?:^|\\s)@(${targets.map(t => t.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})(?=$|\\s|[.,!?;:])`;
+    const regex = new RegExp(pattern, 'gi');
+
+    const parts = [];
+    let lastIndex = 0;
+    let match;
+
+    while ((match = regex.exec(text)) !== null) {
+      const matchStart = match.index + (match[0].startsWith(' ') ? 1 : 0);
+      const matchText = match[0].trim();
+      const matchedName = match[1];
+
+      if (matchStart > lastIndex) {
+        parts.push(renderHighlightedText(text.slice(lastIndex, matchStart), inChatSearchQuery, isCurrentMatchMsg));
+      }
+
+      const target = targets.find(t => t.name.toLowerCase() === matchedName.toLowerCase());
+      const isMe = target?.isMe;
+      const isEveryone = target?.isEveryone;
+
+      parts.push(
+        <span
+          key={`m-${matchStart}-${matchedName}`}
+          className={`gl-mention-pill ${isMe ? 'gl-mention-pill-self' : ''} ${isEveryone ? 'gl-mention-pill-everyone' : ''}`}
+        >
+          @{matchedName}
+        </span>
+      );
+
+      lastIndex = matchStart + matchText.length;
+    }
+
+    if (lastIndex < text.length) {
+      parts.push(renderHighlightedText(text.slice(lastIndex), inChatSearchQuery, isCurrentMatchMsg));
+    }
+
+    return parts;
+  };
+
+  const formatReceiptTime = (isoString) => {
+    if (!isoString) return '';
+    const d = new Date(isoString);
+    if (isNaN(d.getTime())) return '';
+    const now = new Date();
+    const isToday = d.toDateString() === now.toDateString();
+    const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (isToday) return `Today at ${timeStr}`;
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    if (d.toDateString() === yesterday.toDateString()) return `Yesterday at ${timeStr}`;
+    return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} at ${timeStr}`;
+  };
+
+  const handleOpenMessageInfo = async (msg) => {
+    if (!msg || !msg._id) return;
+    setMessageInfoModalMsg(msg);
+    setMessageInfoData(null);
+    setIsLoadingInfo(true);
+    try {
+      const { data } = await axios.get(`/api/messages/info/${msg._id}`);
+      if (data.success) {
+        setMessageInfoData(data);
+      } else {
+        toast.error(data.message || 'Failed to load message info');
+      }
+    } catch (err) {
+      toast.error(err.response?.data?.message || err.message || 'Failed to load message info');
+    } finally {
+      setIsLoadingInfo(false);
+    }
+  };
 
   const handleInputChange = (e) => {
-    setInput(e.target.value);
+    const val = e.target.value;
+    setInput(val);
     sendTyping();
+    checkMentionTrigger(val, e.target.selectionStart);
   };
 
   const handleStartEdit = (msg) => {
@@ -283,11 +805,13 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
     setInput(msg.text || '');
     setReplyingTo(null);
     setActiveMenuMsgId(null);
+    setShowMentionDropdown(false);
   };
 
   const handleCancelEdit = () => {
     setEditingMsg(null);
     setInput('');
+    setShowMentionDropdown(false);
   };
 
   const handleOpenDeleteModal = (msg) => {
@@ -325,13 +849,11 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
       if (data.success) {
         if (deleteType === 'for_me') {
           setMessages(prev => prev.filter(m => m._id !== deletingMsg._id));
-          toast.success('Message deleted for you');
         } else {
           setMessages(prev => prev.map(m => m._id === deletingMsg._id
             ? { ...m, text: 'This message was lost at sea', image: null, isDeletedForAll: true }
             : m
           ));
-          toast.success('Message deleted for everyone');
         }
         if (getUsers) getUsers();
         if (getCrews) getCrews();
@@ -350,19 +872,32 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
     e.preventDefault();
     if (input.trim() === '') return;
     setShowEmojiPicker(false);
+    setShowMentionDropdown(false);
 
     if (editingMsg) {
       const editText = input.trim();
       try {
-        const { data } = await axios.put(`/api/messages/edit/${editingMsg._id}`, { text: editText });
+        const payload = { text: editText };
+        if (selectedUser?.isGroup) {
+          const { mentions, isEveryoneMention } = extractMentionsFromText(editText);
+          payload.mentions = mentions;
+          payload.isEveryoneMention = isEveryoneMention;
+        }
+        const { data } = await axios.put(`/api/messages/edit/${editingMsg._id}`, payload);
         if (data.success) {
-          toast.success('Message edited');
           setMessages(prev => prev.map(m => m._id === editingMsg._id
-            ? { ...m, text: editText, editedAt: new Date() }
+            ? {
+                ...m,
+                text: editText,
+                editedAt: new Date(),
+                mentions: data.message?.mentions || payload.mentions || m.mentions,
+                isEveryoneMention: data.message?.isEveryoneMention ?? payload.isEveryoneMention ?? m.isEveryoneMention,
+              }
             : m
           ));
           setEditingMsg(null);
           setInput('');
+          setTrackedMentions([]);
         } else {
           toast.error(data.message || 'Failed to edit message');
         }
@@ -372,51 +907,327 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
       return;
     }
 
-    const currentReply = replyingTo;
-    setReplyingTo(null);
-    await sendMessage({ text: input.trim(), replyTo: currentReply?._id });
+    const textToSend = input.trim();
     setInput('');
-  };
-
-  const handleSendImage = async (e) => {
-    const file = e.target.files[0];
-    if (!file || !file.type.startsWith('image/')) {
-      toast.error('Select an image file');
-      return;
-    }
-    if (editingMsg) setEditingMsg(null);
     const currentReply = replyingTo;
     setReplyingTo(null);
-    const reader = new FileReader();
-    reader.onloadend = async () => {
-      await sendMessage({ image: reader.result, replyTo: currentReply?._id });
-      e.target.value = '';
-    };
-    reader.readAsDataURL(file);
+
+    try {
+      if (selectedUser?.isGroup) {
+        const { mentions, isEveryoneMention } = extractMentionsFromText(textToSend);
+        await sendMessage({
+          text: textToSend,
+          replyTo: currentReply?._id,
+          mentions,
+          isEveryoneMention,
+        });
+        setTrackedMentions([]);
+      } else {
+        await sendMessage({ text: textToSend, replyTo: currentReply?._id });
+      }
+    } catch (err) {
+      setInput(textToSend);
+    }
   };
 
-  const handleScrollToMessage = (targetId) => {
+  // Chat media list for full-screen lightbox navigation
+  const chatMediaList = useMemo(() => {
+    return (messages || [])
+      .filter((m) => !m.isDeletedForAll && (m.messageType === 'image' || m.messageType === 'video' || m.image))
+      .map((m) => ({
+        _id: m._id,
+        type: m.messageType || 'image',
+        url: m.mediaUrl || m.image,
+        fileName: m.fileName || (m.messageType === 'video' ? 'video.mp4' : 'photo.jpg'),
+        fileSize: m.fileSize,
+        createdAt: m.createdAt,
+        senderName: m.senderId === authUser?._id ? 'You' : (m.senderName || selectedUser?.fullName || 'Pirate'),
+      }));
+  }, [messages, authUser?._id, selectedUser?.fullName]);
+
+  const handleOpenMediaViewer = (msgId) => {
+    const idx = chatMediaList.findIndex((item) => item._id === msgId);
+    setViewerState({
+      isOpen: true,
+      initialIndex: idx >= 0 ? idx : 0,
+    });
+  };
+
+  const handleFilesSelected = (e) => {
+    const fileList = Array.from(e.target.files || []);
+    if (fileList.length === 0) return;
+    if (fileList.length > 10) {
+      toast.error('Maximum 10 files allowed per send. Taking the first 10.');
+    }
+    const batch = fileList.slice(0, 10);
+    setPreviewFiles(batch);
+    setIsPreviewModalOpen(true);
+    setShowAttachMenu(false);
+    e.target.value = '';
+  };
+
+  const handleSendMediaBatch = async ({ text, media }) => {
+    if (!media || media.length === 0) return;
+    const currentReply = replyingTo;
+    setReplyingTo(null);
+    let mentions = [];
+    let isEveryoneMention = false;
+    if (selectedUser?.isGroup && text) {
+      const extracted = extractMentionsFromText(text);
+      mentions = extracted.mentions;
+      isEveryoneMention = extracted.isEveryoneMention;
+    }
+    await sendMessage({
+      text: text || '',
+      media: media,
+      replyTo: currentReply?._id,
+      mentions,
+      isEveryoneMention,
+    });
+  };
+
+  const renderQuoteSnippet = (quoted) => {
+    if (!quoted || typeof quoted !== 'object') return 'Original message unavailable';
+    if (quoted.isDeletedForAll || quoted.text === 'This message was lost at sea') {
+      return <em>This message was lost at sea</em>;
+    }
+    if (quoted.messageType === 'audio') {
+      return `🎤 Voice message (${formatVoiceDuration(quoted.duration || 0)})`;
+    }
+    if (quoted.text) {
+      return quoted.text.length > 55 ? quoted.text.slice(0, 55) + '...' : quoted.text;
+    }
+    if (quoted.messageType === 'image' || quoted.image) return '📷 Photo';
+    if (quoted.messageType === 'video') return '🎥 Video';
+    if (quoted.messageType === 'document') return `📄 ${quoted.fileName || 'Document'}`;
+    return 'Original message unavailable';
+  };
+
+  const renderStatusReplyQuote = (statusReply) => {
+    if (!statusReply || !statusReply.statusId) return null;
+    const isExpired = statusReply.isExpired || (statusReply.expiresAt && new Date(statusReply.expiresAt).getTime() <= Date.now());
+
+    return (
+      <div
+        className="msg-quote-box msg-status-reply-quote"
+        style={{
+          borderLeft: '3px solid #D4A72C',
+          backgroundColor: 'rgba(212, 167, 44, 0.12)',
+          padding: '5px 8px',
+          marginBottom: '5px',
+          borderRadius: '4px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '8px',
+          maxWidth: '100%',
+        }}
+      >
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontSize: '0.68rem', fontWeight: 800, color: '#F2D477', display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <span>📜</span> Status
+          </div>
+          <div
+            style={{
+              fontSize: '0.74rem',
+              color: isExpired ? '#8E9EAB' : '#E6D3A3',
+              fontStyle: isExpired ? 'italic' : 'normal',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              marginTop: '2px',
+            }}
+          >
+            {isExpired
+              ? 'This status expired'
+              : (statusReply.displayText || statusReply.statusSnippet || (statusReply.statusType === 'video' ? '📹 Video' : statusReply.statusType === 'image' ? '📷 Photo' : 'Status'))}
+          </div>
+        </div>
+        {!isExpired && statusReply.mediaUrl && (
+          <img
+            src={statusReply.mediaUrl}
+            alt="Status preview"
+            style={{
+              width: '32px',
+              height: '32px',
+              borderRadius: '4px',
+              objectFit: 'cover',
+              flexShrink: 0,
+              border: '1px solid rgba(212,167,44,0.3)',
+            }}
+          />
+        )}
+      </div>
+    );
+  };
+
+  const handleScrollToMessage = async (targetId) => {
     if (!targetId) {
       toast('Original message unavailable', { icon: '📜' });
       return;
     }
     const idStr = typeof targetId === 'object' ? targetId._id : targetId;
-    const targetEl = document.getElementById(`msg-${idStr}`);
+    let targetEl = document.getElementById(`msg-${idStr}`);
+
     if (targetEl) {
       targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
       setHighlightedMsgId(idStr);
       setTimeout(() => {
         setHighlightedMsgId((curr) => (curr === idStr ? null : curr));
       }, 1500);
-    } else {
+      return;
+    }
+
+    // Original message is not in current DOM; fetch the window around it
+    try {
+      const data = await loadMessagesAround(idStr);
+      if (data && data.success) {
+        requestAnimationFrame(() => {
+          setTimeout(() => {
+            const el = document.getElementById(`msg-${idStr}`);
+            if (el) {
+              el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              setHighlightedMsgId(idStr);
+              setTimeout(() => {
+                setHighlightedMsgId((curr) => (curr === idStr ? null : curr));
+              }, 1500);
+            } else {
+              toast('Original message unavailable', { icon: '📜' });
+            }
+          }, 80);
+        });
+      } else {
+        toast('Original message unavailable', { icon: '📜' });
+      }
+    } catch {
       toast('Original message unavailable', { icon: '📜' });
     }
+  };
+  const scrollToMessage = handleScrollToMessage;
+
+  // Clear in-chat search when switching conversations
+  useEffect(() => {
+    setIsSearchOpen(false);
+    setInChatSearchQuery('');
+    setInChatSearchResults([]);
+    setInChatSearchTotal(0);
+    setInChatSearchIndex(0);
+    setIsInChatSearching(false);
+    setInChatSearchError(null);
+    if (searchAbortCtrlRef.current) searchAbortCtrlRef.current.abort();
+    if (searchDebounceTimerRef.current) clearTimeout(searchDebounceTimerRef.current);
+  }, [selectedUser?._id]);
+
+  // Jump to target message from global search or cross-page links
+  useEffect(() => {
+    if (targetJumpMessageId) {
+      const msgId = targetJumpMessageId;
+      setTargetJumpMessageId(null);
+      setTimeout(() => {
+        scrollToMessage(msgId);
+      }, 120);
+    }
+  }, [targetJumpMessageId, selectedUser?._id]);
+
+  const performInChatSearch = useCallback(async (query) => {
+    if (searchAbortCtrlRef.current) {
+      searchAbortCtrlRef.current.abort();
+    }
+    const trimmed = (query || '').trim();
+    if (trimmed.length < 2) {
+      setInChatSearchResults([]);
+      setInChatSearchTotal(0);
+      setInChatSearchIndex(0);
+      setIsInChatSearching(false);
+      setInChatSearchError(null);
+      return;
+    }
+
+    const abortController = new AbortController();
+    searchAbortCtrlRef.current = abortController;
+    setIsInChatSearching(true);
+    setInChatSearchError(null);
+
+    try {
+      const data = await searchInChat(selectedUser._id, trimmed, { signal: abortController.signal });
+      if (abortController.signal.aborted) return;
+      if (data && data.success) {
+        const msgs = data.messages || [];
+        setInChatSearchResults(msgs);
+        setInChatSearchTotal(data.totalMatches || msgs.length);
+        setInChatSearchIndex(0);
+        setIsInChatSearching(false);
+        if (msgs.length > 0) {
+          scrollToMessage(msgs[0]._id);
+        }
+      } else if (data && !data.cancelled) {
+        setIsInChatSearching(false);
+        setInChatSearchError(data.message || 'Search failed');
+        setInChatSearchResults([]);
+        setInChatSearchTotal(0);
+      }
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        setIsInChatSearching(false);
+        setInChatSearchError(err.message || 'Search failed');
+      }
+    }
+  }, [selectedUser?._id, searchInChat]);
+
+  const handleInChatSearchChange = (e) => {
+    const val = e.target.value;
+    setInChatSearchQuery(val);
+    if (searchDebounceTimerRef.current) {
+      clearTimeout(searchDebounceTimerRef.current);
+    }
+    searchDebounceTimerRef.current = setTimeout(() => {
+      performInChatSearch(val);
+    }, 300);
+  };
+
+  const handleNextMatch = () => {
+    if (inChatSearchResults.length === 0) return;
+    const nextIdx = (inChatSearchIndex + 1) % inChatSearchResults.length;
+    setInChatSearchIndex(nextIdx);
+    scrollToMessage(inChatSearchResults[nextIdx]._id);
+  };
+
+  const handlePrevMatch = () => {
+    if (inChatSearchResults.length === 0) return;
+    const prevIdx = (inChatSearchIndex - 1 + inChatSearchResults.length) % inChatSearchResults.length;
+    setInChatSearchIndex(prevIdx);
+    scrollToMessage(inChatSearchResults[prevIdx]._id);
+  };
+
+  const handleSearchKeyDown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (e.shiftKey) {
+        handlePrevMatch();
+      } else {
+        handleNextMatch();
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      handleCloseSearch();
+    }
+  };
+
+  const handleCloseSearch = () => {
+    setIsSearchOpen(false);
+    setInChatSearchQuery('');
+    setInChatSearchResults([]);
+    setInChatSearchTotal(0);
+    setInChatSearchIndex(0);
+    setIsInChatSearching(false);
+    setInChatSearchError(null);
+    if (searchAbortCtrlRef.current) searchAbortCtrlRef.current.abort();
+    if (searchDebounceTimerRef.current) clearTimeout(searchDebounceTimerRef.current);
   };
 
   const handleCopyMessage = (text) => {
     if (!text) return;
     navigator.clipboard.writeText(text);
-    toast.success('Message copied!');
     setActiveMenuMsgId(null);
   };
 
@@ -514,7 +1325,12 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
     c.name?.toLowerCase().includes(forwardSearch.toLowerCase().trim())
   );
 
-  const handleTouchStart = (msgId) => {
+  const handleTouchStart = (msgId, e) => {
+    if (e && e.currentTarget) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      setMenuPosition(spaceBelow < 280 ? 'above' : 'below');
+    }
     touchTimerRef.current = setTimeout(() => {
       setActiveMenuMsgId(msgId);
     }, 500);
@@ -527,11 +1343,26 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
     }
   };
 
+  const handleChipTouchStart = (msgId, group) => {
+    chipTouchTimerRef.current = setTimeout(() => {
+      setActiveReactionPopup({ msgId, emoji: group.emoji, users: group.users });
+    }, 450);
+  };
+
+  const handleChipTouchEnd = () => {
+    if (chipTouchTimerRef.current) {
+      clearTimeout(chipTouchTimerRef.current);
+      chipTouchTimerRef.current = null;
+    }
+  };
+
   // Close reply preview, edit mode, forward modal, delete modal, or emoji picker on Esc key
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
-        if (showEmojiPicker) {
+        if (activeMenuMsgId) {
+          setActiveMenuMsgId(null);
+        } else if (showEmojiPicker) {
           setShowEmojiPicker(false);
           inputRef.current?.focus();
         } else if (deletingMsg) {
@@ -548,10 +1379,250 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showEmojiPicker, replyingTo, forwardingMsg, editingMsg, deletingMsg]);
+  }, [activeMenuMsgId, showEmojiPicker, replyingTo, forwardingMsg, editingMsg, deletingMsg]);
+
+  // Click-outside listener for mobile header dropdown menu
+  useEffect(() => {
+    if (!showHeaderMenu) return;
+    const handleHeaderOutside = (e) => {
+      if (headerMenuRef.current && !headerMenuRef.current.contains(e.target)) {
+        setShowHeaderMenu(false);
+      }
+    };
+    document.addEventListener('pointerdown', handleHeaderOutside);
+    return () => document.removeEventListener('pointerdown', handleHeaderOutside);
+  }, [showHeaderMenu]);
+
+  // Click-outside listener for active message menu and reaction popup on touch devices
+  useEffect(() => {
+    if (!activeMenuMsgId && !activeReactionPopup) return;
+    const handleOutside = (e) => {
+      if (!e.target.closest('.msg-actions-menu') && !e.target.closest('.gl-reaction-popup') && !e.target.closest('.gl-reaction-chip')) {
+        setActiveMenuMsgId(null);
+        setActiveReactionPopup(null);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
+  }, [activeMenuMsgId, activeReactionPopup]);
+
+  // ── Voice Recording Handlers & Stream Cleanup ──
+  const stopAllMediaTracks = useCallback(() => {
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {}
+      });
+      mediaStreamRef.current = null;
+    }
+  }, []);
+
+  const handleSendVoiceNote = async (audioBlob, durationSec, mimeType, extension) => {
+    setIsUploadingAudio(true);
+    const sendToast = toast.loading('Sending voice message...');
+    try {
+      const waveform = await generateWaveformFromBlob(audioBlob, 48);
+      const fileName = `voice_${Date.now()}.${extension || 'webm'}`;
+      const file = new File([audioBlob], fileName, { type: mimeType });
+
+      const uploadResult = await uploadFileDirectlyToCloudinary({
+        file,
+        backendAxios: axios,
+      });
+
+      const clampedDuration = Math.min(180, Math.max(1, Math.round(durationSec)));
+      const currentReply = replyingTo;
+      setReplyingTo(null);
+
+      await sendMessage({
+        media: [{
+          mediaPublicId: uploadResult.mediaPublicId,
+          mediaUrl: uploadResult.mediaUrl,
+          resourceType: 'audio',
+          fileName: fileName,
+          fileSize: uploadResult.fileSize || file.size,
+          mimeType: uploadResult.mimeType || mimeType,
+          duration: clampedDuration,
+          waveform: waveform,
+        }],
+        replyTo: currentReply?._id,
+      });
+
+      toast.dismiss(sendToast);
+      toast.success('Voice message sent!', { icon: '🎙️' });
+    } catch (err) {
+      toast.dismiss(sendToast);
+      console.error('Failed to upload/send voice note:', err);
+      toast.error(err.response?.data?.message || err.message || 'Failed to send voice message');
+    } finally {
+      setIsUploadingAudio(false);
+    }
+  };
+
+  const startRecording = async () => {
+    if (!isSecureRecordingContext()) {
+      toast.error('Voice recording requires a secure context (HTTPS or localhost)');
+      return;
+    }
+    if (typeof window === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      toast.error('Voice recording is not supported in this browser');
+      return;
+    }
+
+    stopAllVoiceNotes();
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+    } catch (err) {
+      if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
+        toast.error('Microphone permission denied. Please allow microphone access.');
+      } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
+        toast.error('No microphone found on your device.');
+      } else {
+        toast.error(err.message || 'Could not access microphone.');
+      }
+      return;
+    }
+
+    const { mimeType, extension } = getSupportedAudioMimeType();
+    const options = mimeType ? { mimeType } : undefined;
+    let recorder;
+    try {
+      recorder = new MediaRecorder(mediaStreamRef.current, options);
+    } catch {
+      recorder = new MediaRecorder(mediaStreamRef.current);
+    }
+
+    mediaRecorderRef.current = recorder;
+    audioChunksRef.current = [];
+    cancelledRef.current = false;
+
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) {
+        audioChunksRef.current.push(e.data);
+      }
+    };
+
+    recorder.onstop = async () => {
+      const wasCancelled = cancelledRef.current;
+      const chunks = audioChunksRef.current;
+      const durationSec = (Date.now() - recordingStartTimeRef.current) / 1000;
+
+      stopAllMediaTracks();
+      setIsRecording(false);
+      setRecordingSeconds(0);
+      setIsSlideCancelling(false);
+      stopTyping();
+
+      if (wasCancelled) {
+        return;
+      }
+
+      if (durationSec < 1) {
+        toast.error('Voice note discarded (must be at least 1 second)');
+        return;
+      }
+
+      const effectiveMime = recorder.mimeType || mimeType || 'audio/webm';
+      const audioBlob = new Blob(chunks, { type: effectiveMime });
+      if (audioBlob.size === 0) {
+        toast.error('Audio recording was empty');
+        return;
+      }
+
+      await handleSendVoiceNote(audioBlob, durationSec, effectiveMime, extension);
+    };
+
+    recorder.start(100);
+    setIsRecording(true);
+    setRecordingSeconds(0);
+    recordingStartTimeRef.current = Date.now();
+
+    if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+    recordingTimerRef.current = setInterval(() => {
+      const elapsed = Math.floor((Date.now() - recordingStartTimeRef.current) / 1000);
+      setRecordingSeconds(elapsed);
+      if (elapsed >= 180) {
+        toast('Voice message reached 3-minute limit. Sending...', { icon: '⏱️' });
+        stopRecording();
+      }
+    }, 250);
+
+    sendTyping('recording');
+  };
+
+  const stopRecording = () => {
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    } else {
+      stopAllMediaTracks();
+      setIsRecording(false);
+      stopTyping();
+    }
+  };
+
+  const cancelRecording = () => {
+    cancelledRef.current = true;
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    } else {
+      stopAllMediaTracks();
+      setIsRecording(false);
+      stopTyping();
+    }
+    toast('Recording cancelled', { icon: '🗑️' });
+  };
+
+  const handleMicTouchStart = (e) => {
+    touchStartXRef.current = e.touches[0].clientX;
+    setIsSlideCancelling(false);
+    startRecording();
+  };
+
+  const handleMicTouchMove = (e) => {
+    if (!isRecording) return;
+    const currentX = e.touches[0].clientX;
+    const deltaX = currentX - touchStartXRef.current;
+    if (deltaX < -50) {
+      setIsSlideCancelling(true);
+    } else {
+      setIsSlideCancelling(false);
+    }
+  };
+
+  const handleMicTouchEnd = (e) => {
+    if (!isRecording) return;
+    if (isSlideCancelling) {
+      cancelRecording();
+    } else {
+      stopRecording();
+    }
+  };
+
+  const handleMicTouchCancel = () => {
+    if (isRecording) {
+      cancelRecording();
+    }
+  };
 
   // Reset reply preview, edit mode, delete modal, forward modal, emoji picker, and scroll state when switching chat
   useEffect(() => {
+    stopAllVoiceNotes();
+    if (isRecording) {
+      cancelRecording();
+    } else {
+      stopAllMediaTracks();
+    }
     setReplyingTo(null);
     setEditingMsg(null);
     setDeletingMsg(null);
@@ -565,8 +1636,27 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
     isInitialLoadRef.current = true;
     activeChatIdRef.current = selectedUser?._id;
     prevMessagesLengthRef.current = 0;
+    lastMessageIdRef.current = null;
+    loadingOlderRef.current = false;
+    if (setHasMoreMessages) setHasMoreMessages(true);
     if (selectedUser) getMessages(selectedUser._id);
   }, [selectedUser]);
+
+  // Tab hidden / component unmount safety: never leave mic recording active
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.hidden && isRecording) {
+        cancelRecording();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+      stopAllMediaTracks();
+      stopAllVoiceNotes();
+    };
+  }, [isRecording, stopAllMediaTracks]);
 
   // Scroll management: initial load scroll, smooth scroll on send / near bottom, and unread counter while scrolled up
   useEffect(() => {
@@ -578,6 +1668,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
       activeChatIdRef.current = selectedUser._id;
       isInitialLoadRef.current = true;
       prevMessagesLengthRef.current = 0;
+      lastMessageIdRef.current = null;
     }
 
     const prevLen = prevMessagesLengthRef.current;
@@ -594,34 +1685,41 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
         isAtBottomRef.current = true;
         setShowScrollBottom(false);
         setUnreadCount(0);
+        lastMessageIdRef.current = messages[currLen - 1]?._id;
       }
     } else if (currLen > prevLen) {
       const lastMsg = messages[currLen - 1];
-      const isMine = lastMsg?.senderId === authUser?._id;
+      const isNewMessageAtBottom = lastMsg && lastMsg._id !== lastMessageIdRef.current;
 
-      if (isMine) {
-        // Auto-scroll when the user sends a message
-        container.scrollTo({
-          top: container.scrollHeight,
-          behavior: 'smooth',
-        });
-        isAtBottomRef.current = true;
-        setShowScrollBottom(false);
-        setUnreadCount(0);
-      } else {
-        // Auto-scroll only when user is already near bottom
-        if (isAtBottomRef.current) {
+      // Only handle auto-scroll or unread count for messages appended at the bottom (not prepended older messages)
+      if (isNewMessageAtBottom) {
+        const isMine = lastMsg?.senderId === authUser?._id;
+
+        if (isMine) {
+          // Auto-scroll when the user sends a message
           container.scrollTo({
             top: container.scrollHeight,
             behavior: 'smooth',
           });
+          isAtBottomRef.current = true;
+          setShowScrollBottom(false);
           setUnreadCount(0);
         } else {
-          // Scrolled up: show badge and do NOT force-scroll
-          const newCount = currLen - prevLen;
-          setUnreadCount((prev) => prev + newCount);
-          setShowScrollBottom(true);
+          // Auto-scroll only when user is already near bottom
+          if (isAtBottomRef.current) {
+            container.scrollTo({
+              top: container.scrollHeight,
+              behavior: 'smooth',
+            });
+            setUnreadCount(0);
+          } else {
+            // Scrolled up: show badge and do NOT force-scroll
+            const newCount = currLen - prevLen;
+            setUnreadCount((prev) => prev + newCount);
+            setShowScrollBottom(true);
+          }
         }
+        lastMessageIdRef.current = lastMsg?._id;
       }
     }
 
@@ -634,13 +1732,16 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
   const isOnline = onlineUsers.includes(selectedUser._id);
   const currentChatTyping = typingUsers[selectedUser._id];
   const isTyping = Boolean(currentChatTyping && currentChatTyping.length > 0);
+  const isRecordingOther = Boolean(currentChatTyping && currentChatTyping.some(u => u.action === 'recording'));
 
   const presenceText = selectedUser.isGroup
     ? (isTyping
         ? formatCrewTyping(currentChatTyping)
         : `👑 ${selectedUser.captain?._id === authUser?._id ? 'You' : (selectedUser.captain?.fullName || 'Captain')} • ${selectedUser.members?.length || 0} Pirates`)
     : (isTyping
-        ? `${selectedUser.fullName?.trim().split(' ')[0] || 'Pirate'} is sharpening swords...`
+        ? (isRecordingOther
+            ? "recording a voice message..."
+            : `${selectedUser.fullName?.trim().split(' ')[0] || 'Pirate'} is sharpening swords...`)
         : formatPresence(isOnline, selectedUser.lastSeen));
 
   return (
@@ -656,47 +1757,20 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
         backgroundColor: '#06111F',
       }}
     >
-      {/* ── Active Chat Theme Wallpaper Layer ── */}
-      {activeChatTheme && (
-        <div
-          className="gl-chat-theme-layer"
-          style={{
-            position: 'absolute',
-            inset: 0,
-            backgroundImage: `url('${activeChatTheme}')`,
-            backgroundSize: 'cover',
-            backgroundPosition: 'center',
-            backgroundRepeat: 'no-repeat',
-            zIndex: 0,
-            pointerEvents: 'none',
-          }}
-        >
-          {/* Subtle dark backdrop overlay so chat bubbles are crisp and legible */}
-          <div
-            style={{
-              position: 'absolute',
-              inset: 0,
-              backgroundColor: 'rgba(6, 17, 31, 0.45)',
-            }}
-          />
-        </div>
-      )}
-
       {/* ── Floating Header ── */}
       <div className="gl-chat-header" style={{ position: 'relative', zIndex: 2 }}>
         {/* Back button (mobile) */}
         <button
           id="chat-back-btn"
-          onClick={() => setSelectedUser(null)}
-          style={{
-            display: 'none',
-            background: 'none', border: 'none', cursor: 'pointer',
-            color: 'var(--gold-bright)', fontSize: '1.2rem', padding: '4px',
-          }}
-          className="md:hidden"
+          type="button"
+          onClick={onBack ? onBack : () => setSelectedUser(null)}
+          className="gl-chat-back-btn"
           aria-label="Back to conversation list"
+          title="Back to conversation list"
         >
-          ←
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#F2D477" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
         </button>
 
         {/* ── Grand Line Contact Plaque (Resilient & Responsive) ── */}
@@ -735,6 +1809,24 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                     CREW
                   </span>
                 )}
+                {currentDisappearingSecs > 0 && (
+                  <span
+                    id="header-disappearing-timer-icon"
+                    className="gl-header-timer-icon"
+                    title={formatDisappearingTooltip(currentDisappearingSecs)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      cursor: 'help',
+                      fontSize: '0.85rem',
+                      lineHeight: 1
+                    }}
+                    aria-label="Disappearing messages enabled"
+                  >
+                    ⏱️
+                  </span>
+                )}
               </div>
               <span
                 className="gl-contact-sub"
@@ -755,7 +1847,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
           </div>
         </div>
 
-        {/* Pirate Ship Control-Panel Header Actions (Audio Call, Video Call, Search, Crew Info) */}
+        {/* Desktop & Tablet Pirate Ship Control-Panel Header Actions (>= 768px) */}
         <div className="gl-helm-control-cluster" role="toolbar" aria-label="Chat header actions">
           {/* Audio Call */}
           <HelmControlButton
@@ -790,74 +1882,303 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
             )}
           </HelmControlButton>
 
-          {/* Search */}
+          {/* Desktop More Actions */}
           <HelmControlButton
-            id="header-search-btn"
-            label="Search"
-            onClick={() => toast('Log Pose searching logs...', { icon: '🔍' })}
+            id="header-desktop-more-btn"
+            label="More Options"
+            onClick={() => setShowHeaderMenu(prev => !prev)}
           >
             {(goldGrad) => (
-              <g>
-                <circle cx="21.5" cy="21.5" r="5.8" stroke={goldGrad} strokeWidth="2.2" fill="none" />
-                <line x1="25.8" y1="25.8" x2="31" y2="31" stroke={goldGrad} strokeWidth="2.5" strokeLinecap="round" />
-                <line x1="21.5" y1="18.5" x2="21.5" y2="24.5" stroke="#F5D37B" strokeWidth="0.8" strokeLinecap="round" opacity="0.9" />
-                <line x1="18.5" y1="21.5" x2="24.5" y2="21.5" stroke="#F5D37B" strokeWidth="0.8" strokeLinecap="round" opacity="0.9" />
-                <circle cx="21.5" cy="21.5" r="1.1" fill="#FFF7CA" />
-              </g>
-            )}
-          </HelmControlButton>
-
-          {/* Crew Info */}
-          <HelmControlButton
-            id="header-crew-info-btn"
-            label="Crew Info"
-            onClick={() => {
-              if (onToggleRightSidebar) {
-                onToggleRightSidebar();
-              } else {
-                toast(`${selectedUser.isGroup ? 'Grand Line Fleet' : selectedUser.fullName} info`, { icon: '📜' });
-              }
-            }}
-          >
-            {(goldGrad) => (
-              <g>
-                <circle cx="23" cy="23" r="8.2" stroke={goldGrad} strokeWidth="1.6" fill="none" />
-                <circle cx="23" cy="18.6" r="1.3" fill="#FFF7CA" stroke="#B8860B" strokeWidth="0.4" />
-                <path
-                  d="M21.6 22 h2.4 v5.2 h1.8"
-                  stroke={goldGrad}
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  fill="none"
-                />
-                <line x1="21" y1="27.2" x2="25.8" y2="27.2" stroke={goldGrad} strokeWidth="1.2" strokeLinecap="round" />
+              <g fill={goldGrad}>
+                <circle cx="23" cy="15" r="2.2" />
+                <circle cx="23" cy="23" r="2.2" />
+                <circle cx="23" cy="31" r="2.2" />
               </g>
             )}
           </HelmControlButton>
         </div>
+
+        {/* Mobile Compact Header Action Cluster (< 768px) */}
+        <div className="gl-header-mobile-cluster" ref={headerMenuRef}>
+          {/* Quick Voice Call */}
+          <button
+            type="button"
+            className="gl-header-mobile-btn"
+            onClick={() => initiateCall(selectedUser, 'audio')}
+            title="Audio Call"
+            aria-label="Audio Call"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#F2D477" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+            </svg>
+          </button>
+
+          {/* 3-Dots Overflow Menu Trigger */}
+          <button
+            id="chat-header-more-btn"
+            type="button"
+            className="gl-header-mobile-btn"
+            onClick={() => setShowHeaderMenu(prev => !prev)}
+            aria-label="More actions"
+            title="More actions"
+            aria-expanded={showHeaderMenu}
+          >
+            <span style={{ fontSize: '1.25rem', lineHeight: 1, color: '#F2D477', fontWeight: 700 }}>⋮</span>
+          </button>
+
+          {/* Overflow Dropdown Menu */}
+          {showHeaderMenu && (
+            <div className="gl-header-dropdown-menu" role="menu">
+              <button
+                type="button"
+                className="gl-header-dropdown-item"
+                onClick={() => {
+                  setShowHeaderMenu(false);
+                  initiateCall(selectedUser, 'video');
+                }}
+              >
+                <span className="icon">📹</span>
+                <span>Video Call</span>
+              </button>
+              <button
+                type="button"
+                id="phone-menu-search-messages-btn"
+                className="gl-header-dropdown-item"
+                onClick={() => {
+                  setShowHeaderMenu(false);
+                  setIsSearchOpen(true);
+                  setTimeout(() => inChatSearchInputRef.current?.focus(), 60);
+                }}
+              >
+                <span className="icon">🔍</span>
+                <span>Search Messages</span>
+              </button>
+              <button
+                type="button"
+                className="gl-header-dropdown-item"
+                onClick={() => {
+                  setShowHeaderMenu(false);
+                  if (onToggleRightSidebar) onToggleRightSidebar();
+                }}
+              >
+                <span className="icon">📜</span>
+                <span>{selectedUser.isGroup ? 'Crew Info' : 'Contact Info'}</span>
+              </button>
+
+              {/* Block & Report actions for 1-to-1 chats */}
+              {!selectedUser.isGroup && (
+                <>
+                  <div style={{ height: '1px', background: 'rgba(212, 167, 44, 0.25)', margin: '4px 0' }} />
+                  {isBlockedByMe ? (
+                    <button
+                      type="button"
+                      id="header-unblock-pirate-btn"
+                      className="gl-header-dropdown-item"
+                      onClick={() => {
+                        setShowHeaderMenu(false);
+                        unblockUser(selectedUser._id);
+                      }}
+                    >
+                      <span className="icon">🔓</span>
+                      <span>Unblock Pirate</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      id="header-block-pirate-btn"
+                      className="gl-header-dropdown-item"
+                      onClick={() => {
+                        setShowHeaderMenu(false);
+                        setConfirmBlockUser(selectedUser);
+                      }}
+                      style={{ color: '#E74C3C' }}
+                    >
+                      <span className="icon">🚫</span>
+                      <span>Block Pirate</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    id="header-report-pirate-btn"
+                    className="gl-header-dropdown-item"
+                    onClick={() => {
+                      setShowHeaderMenu(false);
+                      setReportTarget({ targetUser: selectedUser, messageId: null });
+                    }}
+                  >
+                    <span className="icon">📜</span>
+                    <span>Report Pirate</span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* ── Messages stream (Transparent backdrop to scenic harbor/wallpaper) ── */}
+      {/* ── In-Chat Search Bar (Responsive full width under header) ── */}
+      {isSearchOpen && (
+        <div className="gl-inchat-search-bar" role="search" aria-label="In-chat message search">
+          <div className="gl-inchat-search-input-wrapper">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#D4A72C" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+              <circle cx="11" cy="11" r="8"/>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <input
+              ref={inChatSearchInputRef}
+              id="in-chat-search-input"
+              className="gl-inchat-search-input"
+              type="text"
+              placeholder={`Search messages in ${selectedUser?.isGroup ? selectedUser.name : selectedUser?.fullName}...`}
+              value={inChatSearchQuery}
+              onChange={handleInChatSearchChange}
+              onKeyDown={handleSearchKeyDown}
+              autoFocus
+              aria-label="Search messages in this chat"
+            />
+            {/* Status / Match Counter */}
+            {isInChatSearching ? (
+              <span className="gl-search-counter">
+                <span className="gl-spinner-small" style={{ display: 'inline-block', width: '12px', height: '12px', border: '2px solid rgba(212,167,44,0.3)', borderTopColor: '#D4A72C', borderRadius: '50%', animation: 'spin 0.8s linear infinite' }} />
+                <span>Searching...</span>
+              </span>
+            ) : inChatSearchError ? (
+              <span className="gl-search-counter error" title={inChatSearchError}>
+                ⚠️ {inChatSearchError}
+              </span>
+            ) : inChatSearchQuery.trim().length >= 2 ? (
+              <span className="gl-search-counter" id="in-chat-match-counter">
+                {inChatSearchResults.length === 0 ? 'No results' : `${inChatSearchIndex + 1} of ${inChatSearchTotal}`}
+              </span>
+            ) : null}
+          </div>
+
+          {/* Up (Prev) Arrow */}
+          <button
+            type="button"
+            id="in-chat-search-prev-btn"
+            className="gl-search-btn"
+            onClick={handlePrevMatch}
+            disabled={inChatSearchResults.length <= 1}
+            title="Previous match (Shift+Enter)"
+            aria-label="Previous match"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="18 15 12 9 6 15" />
+            </svg>
+          </button>
+
+          {/* Down (Next) Arrow */}
+          <button
+            type="button"
+            id="in-chat-search-next-btn"
+            className="gl-search-btn"
+            onClick={handleNextMatch}
+            disabled={inChatSearchResults.length <= 1}
+            title="Next match (Enter)"
+            aria-label="Next match"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+
+          {/* Close Button */}
+          <button
+            type="button"
+            id="in-chat-search-close-btn"
+            className="gl-search-btn"
+            onClick={handleCloseSearch}
+            title="Close search (Esc)"
+            aria-label="Close search"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+      )}
+
+      {/* ── Conversation Message Section with Full Fixed Treasure Map Background ── */}
       <div
-        ref={messagesContainerRef}
-        onScroll={handleScroll}
-        className="gl-messages-container"
+        className="gl-chat-conversation-wrapper"
         style={{
           flex: 1,
           minHeight: 0,
-          overflowY: 'auto',
-          overflowX: 'hidden',
-          padding: '16px 12px 10px',
+          position: 'relative',
+          overflow: 'hidden',
           display: 'flex',
           flexDirection: 'column',
-          gap: '12px',
-          position: 'relative',
-          zIndex: 1,
+          width: '100%',
         }}
-        aria-live="polite"
-        aria-label="Messages"
       >
+        {/* Fixed Stationary Background Layer covering 100% of the conversation area */}
+        {activeChatTheme && (
+          <div
+            className="gl-chat-theme-layer"
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              overflow: 'hidden',
+              zIndex: 0,
+              pointerEvents: 'none',
+            }}
+          >
+            <div
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                backgroundImage: `url('${activeChatTheme}')`,
+                backgroundSize: 'cover',
+                backgroundPosition: 'center center',
+                backgroundRepeat: 'no-repeat',
+              }}
+            />
+            {/* Subtle overlay so message bubbles and text remain crisp and high contrast */}
+            <div
+              style={{
+                position: 'absolute',
+                inset: 0,
+                backgroundColor: 'rgba(6, 17, 31, 0.2)',
+              }}
+            />
+          </div>
+        )}
+
+        {/* ── Messages stream (Transparent backdrop so stationary wallpaper shows through) ── */}
+        <div
+          ref={messagesContainerRef}
+          onScroll={handleScroll}
+          className="gl-messages-container"
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: 'auto',
+            overflowX: 'hidden',
+            padding: '16px 12px 10px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '12px',
+            position: 'relative',
+            zIndex: 1,
+            background: 'transparent',
+          }}
+          aria-live="polite"
+          aria-label="Messages"
+        >
+        {/* Themed Loading Older Messages Indicator */}
+        {isLoadingOlder && (
+          <div className="gl-loading-older-messages" role="status" aria-label="Loading older messages">
+            <span className="gl-loading-older-spinner" aria-hidden="true">🧭</span>
+            <span>Unfurling older logbook scrolls...</span>
+          </div>
+        )}
+
         {messages.map((msg, index) => {
           const isMine = msg.senderId === authUser._id;
           const prevMsg = index > 0 ? messages[index - 1] : null;
@@ -915,15 +2236,26 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
 
               {/* Message bubble wrapper */}
               <div
-                className={`msg-wrapper ${isMine ? 'msg-wrapper-outgoing' : 'msg-wrapper-incoming'}`}
+                className={`msg-wrapper ${isMine ? 'msg-wrapper-outgoing' : 'msg-wrapper-incoming'} ${inChatSearchResults.length > 0 && inChatSearchResults[inChatSearchIndex]?._id === msg._id ? 'gl-msg-active-match' : ''}`}
                 id={`msg-${msg._id}`}
-                onTouchStart={() => handleTouchStart(msg._id)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const spaceBelow = window.innerHeight - rect.bottom;
+                  setMenuPosition(spaceBelow < 280 ? 'above' : 'below');
+                  setActiveMenuMsgId((prev) => (prev === msg._id ? null : msg._id));
+                }}
+                onTouchStart={(e) => handleTouchStart(msg._id, e)}
                 onTouchEnd={handleTouchEnd}
                 onTouchMove={handleTouchEnd}
               >
                 {/* Floating Action Menu (Reactions row, Reply, Copy, Forward, Edit, Delete) */}
                 {!msg.isDeletedForAll && (
-                  <div className={`msg-actions-menu ${activeMenuMsgId === msg._id ? 'active' : ''}`}>
+                  <div
+                    className={`msg-actions-menu ${activeMenuMsgId === msg._id ? 'active' : ''} ${menuPosition === 'above' ? 'position-above' : 'position-below'}`}
+                    onContextMenu={(e) => e.stopPropagation()}
+                  >
                     {/* Quick Reaction Row */}
                     {!isCrewSystemMsg && (
                       <div className="msg-reaction-quick-row">
@@ -963,7 +2295,8 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                         }}
                         title="Reply"
                       >
-                        ↩ Reply
+                        <span className="msg-action-icon">↩</span>
+                        <span className="msg-action-text">Reply</span>
                       </button>
                       {Boolean(msg.text) && (
                         <button
@@ -975,7 +2308,8 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                           }}
                           title="Copy text"
                         >
-                          📋 Copy
+                          <span className="msg-action-icon">📋</span>
+                          <span className="msg-action-text">Copy</span>
                         </button>
                       )}
                       {!isCrewSystemMsg && (
@@ -988,10 +2322,44 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                           }}
                           title="Forward message"
                         >
-                          ↪ Forward
+                          <span className="msg-action-icon">↪</span>
+                          <span className="msg-action-text">Forward</span>
                         </button>
                       )}
-                      {isMine && Boolean(msg.text) && !isCrewSystemMsg && (Date.now() - new Date(msg.createdAt).getTime() <= 15 * 60 * 1000) && (
+                      {!isCrewSystemMsg && !msg.isDeletedForAll && (
+                        <button
+                          type="button"
+                          id={`msg-star-btn-${msg._id}`}
+                          className="msg-action-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleStar(msg);
+                            setActiveMenuMsgId(null);
+                          }}
+                          title={msg.isStarred ? "Unstar message" : "Star message"}
+                        >
+                          <span className="msg-action-icon" style={{ color: msg.isStarred ? '#FFD700' : 'inherit' }}>
+                            {msg.isStarred ? '★' : '☆'}
+                          </span>
+                          <span className="msg-action-text">{msg.isStarred ? 'Unstar' : 'Star'}</span>
+                        </button>
+                      )}
+                      {isMine && !isCrewSystemMsg && !msg.isDeletedForAll && (
+                        <button
+                          type="button"
+                          className="msg-action-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleOpenMessageInfo(msg);
+                            setActiveMenuMsgId(null);
+                          }}
+                          title="Message Info"
+                        >
+                          <span className="msg-action-icon">ℹ️</span>
+                          <span className="msg-action-text">Info</span>
+                        </button>
+                      )}
+                      {isMine && Boolean(msg.text) && msg.messageType !== 'audio' && !isCrewSystemMsg && (Date.now() - new Date(msg.createdAt).getTime() <= 15 * 60 * 1000) && (
                         <button
                           type="button"
                           className="msg-action-btn"
@@ -1001,20 +2369,44 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                           }}
                           title="Edit message"
                         >
-                          ✏️ Edit
+                          <span className="msg-action-icon">✏️</span>
+                          <span className="msg-action-text">Edit</span>
                         </button>
                       )}
                       <button
                         type="button"
-                        className="msg-action-btn"
+                        className="msg-action-btn msg-action-btn-delete"
                         onClick={(e) => {
                           e.stopPropagation();
                           handleOpenDeleteModal(msg);
                         }}
                         title="Delete message"
                       >
-                        🗑️ Delete
+                        <span className="msg-action-icon">🗑️</span>
+                        <span className="msg-action-text">Delete</span>
                       </button>
+                      {!isMine && !isCrewSystemMsg && !msg.isDeletedForAll && (
+                        <button
+                          type="button"
+                          id={`report-msg-${msg._id}`}
+                          className="msg-action-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setActiveMenuMsgId(null);
+                            const target = selectedUser.isGroup
+                              ? { _id: msg.senderId?._id || msg.senderId, fullName: msg.senderName || 'Pirate' }
+                              : selectedUser;
+                            setReportTarget({
+                              targetUser: target,
+                              messageId: msg._id,
+                            });
+                          }}
+                          title="Report message"
+                        >
+                          <span className="msg-action-icon">📜</span>
+                          <span className="msg-action-text">Report</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1124,15 +2516,18 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                         <span className="msg-time-label">{formatMessageTime(msg.createdAt)}</span>
                       </span>
                     </div>
-                  ) : msg.image ? (
+                  ) : (msg.messageType === 'image' || (!msg.messageType && msg.image)) ? (
                     <div
-                      className={`msg-bubble ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
+                      className={`msg-bubble msg-bubble-media ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
                       style={{ padding: '6px', flexDirection: 'column', gap: '4px' }}
                     >
                       <span className="msg-corner-tab tl" aria-hidden="true" />
                       <span className="msg-corner-tab tr" aria-hidden="true" />
                       <span className="msg-corner-tab bl" aria-hidden="true" />
                       <span className="msg-corner-tab br" aria-hidden="true" />
+
+                      {/* Status Reply Quote Block */}
+                      {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
 
                       {/* Quoted Reply Block */}
                       {msg.replyTo && (
@@ -1154,28 +2549,41 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                                   : (typeof msg.replyTo === 'object' && msg.replyTo.senderId === authUser?._id ? 'You' : (selectedUser.isGroup ? 'Pirate' : selectedUser.fullName)))}
                           </span>
                           <span className="msg-quote-text">
-                            {typeof msg.replyTo === 'object'
-                              ? (msg.replyTo.isDeletedForAll || msg.replyTo.text === 'This message was lost at sea'
-                                  ? <em>This message was lost at sea</em>
-                                  : (msg.replyTo.text
-                                      ? (msg.replyTo.text.length > 55 ? msg.replyTo.text.slice(0, 55) + '...' : msg.replyTo.text)
-                                      : (msg.replyTo.image ? '📷 Photo' : 'Original message unavailable')))
-                              : 'Original message unavailable'}
+                            {renderQuoteSnippet(msg.replyTo)}
                           </span>
                         </div>
                       )}
 
-                      <img
-                        src={msg.image}
-                        alt="Shared image"
-                        style={{
-                          maxWidth: '240px',
-                          borderRadius: '6px',
-                          border: isMine ? '1.5px solid rgba(212,167,44,0.5)' : '1.5px solid rgba(140,106,26,0.4)',
-                          display: 'block',
-                        }}
-                      />
+                      {/* Image Thumbnail - Click opens full-screen MediaViewerModal */}
+                      <div
+                        className="gl-msg-media-wrapper"
+                        onClick={() => handleOpenMediaViewer(msg._id)}
+                        title="Click to expand photo"
+                        style={{ cursor: 'pointer', position: 'relative' }}
+                      >
+                        <img
+                          src={msg.mediaUrl || msg.image}
+                          alt={msg.fileName || 'Shared photo'}
+                          style={{
+                            maxWidth: 'min(280px, 100%)',
+                            width: 'auto',
+                            maxHeight: '320px',
+                            borderRadius: '6px',
+                            border: isMine ? '1.5px solid rgba(212,167,44,0.5)' : '1.5px solid rgba(140,106,26,0.4)',
+                            display: 'block',
+                            objectFit: 'contain',
+                          }}
+                          loading="lazy"
+                        />
+                      </div>
+
+                      {/* Caption */}
+                      {msg.text && (
+                        <span className="msg-text-content" style={{ padding: '2px 4px 0' }}>{renderMessageContent(msg)}</span>
+                      )}
+
                       <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end', padding: '2px 4px 0' }}>
+                        {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
                         <span className="msg-time-label">
                           {formatMessageTime(msg.createdAt)}
                           {msg.editedAt && (
@@ -1192,17 +2600,18 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                         )}
                       </div>
                     </div>
-                  ) : (
+                  ) : msg.messageType === 'video' ? (
                     <div
-                      className={`msg-bubble ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
-                      role="article"
-                      aria-label={`${isMine ? 'You' : selectedUser.fullName}: ${msg.text}`}
+                      className={`msg-bubble msg-bubble-video ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
+                      style={{ padding: '6px', flexDirection: 'column', gap: '4px' }}
                     >
-                      {/* 4 Curled Corner Tabs on Parchment Paper */}
                       <span className="msg-corner-tab tl" aria-hidden="true" />
                       <span className="msg-corner-tab tr" aria-hidden="true" />
                       <span className="msg-corner-tab bl" aria-hidden="true" />
                       <span className="msg-corner-tab br" aria-hidden="true" />
+
+                      {/* Status Reply Quote Block */}
+                      {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
 
                       {/* Quoted Reply Block */}
                       {msg.replyTo && (
@@ -1224,19 +2633,35 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                                   : (typeof msg.replyTo === 'object' && msg.replyTo.senderId === authUser?._id ? 'You' : (selectedUser.isGroup ? 'Pirate' : selectedUser.fullName)))}
                           </span>
                           <span className="msg-quote-text">
-                            {typeof msg.replyTo === 'object'
-                              ? (msg.replyTo.isDeletedForAll || msg.replyTo.text === 'This message was lost at sea'
-                                  ? <em>This message was lost at sea</em>
-                                  : (msg.replyTo.text
-                                      ? (msg.replyTo.text.length > 55 ? msg.replyTo.text.slice(0, 55) + '...' : msg.replyTo.text)
-                                      : (msg.replyTo.image ? '📷 Photo' : 'Original message unavailable')))
-                              : 'Original message unavailable'}
+                            {renderQuoteSnippet(msg.replyTo)}
                           </span>
                         </div>
                       )}
 
-                      <span className="msg-text-content">{msg.text}</span>
-                      <span className="msg-meta-row">
+                      {/* Inline Video Player */}
+                      <div className="gl-msg-video-wrapper" style={{ position: 'relative' }}>
+                        <video
+                          src={msg.mediaUrl}
+                          controls
+                          preload="metadata"
+                          style={{
+                            maxWidth: 'min(300px, 100%)',
+                            maxHeight: '240px',
+                            borderRadius: '6px',
+                            border: isMine ? '1.5px solid rgba(212,167,44,0.5)' : '1.5px solid rgba(140,106,26,0.4)',
+                            display: 'block',
+                            backgroundColor: '#000',
+                          }}
+                        />
+                      </div>
+
+                      {/* Caption */}
+                      {msg.text && (
+                        <span className="msg-text-content" style={{ padding: '2px 4px 0' }}>{renderMessageContent(msg)}</span>
+                      )}
+
+                      <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end', padding: '2px 4px 0' }}>
+                        {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
                         <span className="msg-time-label">
                           {formatMessageTime(msg.createdAt)}
                           {msg.editedAt && (
@@ -1251,9 +2676,305 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                             {isDelivered ? '✓✓' : '✓'}
                           </span>
                         )}
-                      </span>
+                      </div>
                     </div>
-                  )}
+                  ) : msg.messageType === 'document' ? (
+                    <div
+                      className={`msg-bubble msg-bubble-doc ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
+                      style={{ padding: '8px 10px', flexDirection: 'column', gap: '6px' }}
+                    >
+                      <span className="msg-corner-tab tl" aria-hidden="true" />
+                      <span className="msg-corner-tab tr" aria-hidden="true" />
+                      <span className="msg-corner-tab bl" aria-hidden="true" />
+                      <span className="msg-corner-tab br" aria-hidden="true" />
+
+                      {/* Status Reply Quote Block */}
+                      {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
+
+                      {/* Quoted Reply Block */}
+                      {msg.replyTo && (
+                        <div
+                          className="msg-quote-box"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleScrollToMessage(msg.replyTo);
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          title="Click to jump to quoted message"
+                        >
+                          <span className="msg-quote-sender">
+                            {typeof msg.replyTo === 'object' && msg.replyTo.senderName
+                              ? (msg.replyTo.senderId === authUser?._id || msg.replyTo.senderId?._id === authUser?._id ? 'You' : msg.replyTo.senderName)
+                              : (typeof msg.replyTo === 'object' && msg.replyTo.senderId?.fullName
+                                  ? (msg.replyTo.senderId._id === authUser?._id ? 'You' : msg.replyTo.senderId.fullName)
+                                  : (typeof msg.replyTo === 'object' && msg.replyTo.senderId === authUser?._id ? 'You' : (selectedUser.isGroup ? 'Pirate' : selectedUser.fullName)))}
+                          </span>
+                          <span className="msg-quote-text">
+                            {renderQuoteSnippet(msg.replyTo)}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Document Card */}
+                      <a
+                        href={msg.mediaUrl}
+                        download={msg.fileName || 'document'}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="gl-msg-doc-card"
+                        title={`Download ${msg.fileName || 'document'}`}
+                      >
+                        <div className="gl-doc-card-icon">
+                          {getDocumentIcon(msg.fileName)}
+                        </div>
+                        <div className="gl-doc-card-info">
+                          <span className="gl-doc-card-name" title={msg.fileName}>
+                            {renderHighlightedText(msg.fileName || 'Document', inChatSearchQuery, inChatSearchResults.length > 0 && inChatSearchResults[inChatSearchIndex]?._id === msg._id)}
+                          </span>
+                          <span className="gl-doc-card-size">
+                            {formatFileSize(msg.fileSize)}
+                          </span>
+                        </div>
+                        <div className="gl-doc-card-download-btn" aria-label="Download file">
+                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                            <polyline points="7 10 12 15 17 10"/>
+                            <line x1="12" y1="15" x2="12" y2="3"/>
+                          </svg>
+                        </div>
+                      </a>
+
+                      {/* Caption */}
+                      {msg.text && (
+                        <span className="msg-text-content" style={{ padding: '0 4px' }}>{renderMessageContent(msg)}</span>
+                      )}
+
+                      <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end', padding: '2px 4px 0' }}>
+                        {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
+                        <span className="msg-time-label">
+                          {formatMessageTime(msg.createdAt)}
+                          {msg.editedAt && (
+                            <span className="msg-edited-tag" title={`Edited ${formatMessageTime(msg.editedAt)}`}> edited</span>
+                          )}
+                        </span>
+                        {isMine && (
+                          <span
+                            className={`msg-checks-label ${isSeen ? 'seen' : isDelivered ? 'delivered' : 'sent'}`}
+                            title={isSeen ? 'Seen' : isDelivered ? 'Delivered' : 'Sent (User Offline)'}
+                          >
+                            {isDelivered ? '✓✓' : '✓'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ) : msg.messageType === 'audio' ? (
+                    <div
+                      className={`msg-bubble msg-bubble-audio ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
+                      style={{ padding: '8px 10px', flexDirection: 'column', gap: '6px' }}
+                    >
+                      <span className="msg-corner-tab tl" aria-hidden="true" />
+                      <span className="msg-corner-tab tr" aria-hidden="true" />
+                      <span className="msg-corner-tab bl" aria-hidden="true" />
+                      <span className="msg-corner-tab br" aria-hidden="true" />
+
+                      {/* Status Reply Quote Block */}
+                      {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
+
+                      {/* Quoted Reply Block */}
+                      {msg.replyTo && (
+                        <div
+                          className="msg-quote-box"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleScrollToMessage(msg.replyTo);
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          title="Click to jump to quoted message"
+                        >
+                          <span className="msg-quote-sender">
+                            {typeof msg.replyTo === 'object' && msg.replyTo.senderName
+                              ? (msg.replyTo.senderId === authUser?._id || msg.replyTo.senderId?._id === authUser?._id ? 'You' : msg.replyTo.senderName)
+                              : (typeof msg.replyTo === 'object' && msg.replyTo.senderId?.fullName
+                                  ? (msg.replyTo.senderId._id === authUser?._id ? 'You' : msg.replyTo.senderId.fullName)
+                                  : (typeof msg.replyTo === 'object' && msg.replyTo.senderId === authUser?._id ? 'You' : (selectedUser.isGroup ? 'Pirate' : selectedUser.fullName)))}
+                          </span>
+                          <span className="msg-quote-text">
+                            {renderQuoteSnippet(msg.replyTo)}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Voice Note Player */}
+                      <VoiceMessageBubble
+                        message={msg}
+                        isMine={isMine}
+                        authUser={authUser}
+                        backendAxios={axios}
+                      />
+
+                      <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end', padding: '2px 4px 0' }}>
+                        {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
+                        <span className="msg-time-label">
+                          {formatMessageTime(msg.createdAt)}
+                        </span>
+                        {isMine && (
+                          <span
+                            className={`msg-checks-label ${isSeen ? 'seen' : isDelivered ? 'delivered' : 'sent'}`}
+                            title={isSeen ? 'Seen' : isDelivered ? 'Delivered' : 'Sent (User Offline)'}
+                          >
+                            {isDelivered ? '✓✓' : '✓'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ) : (() => {
+                    const emojiMeta = (!msg.messageType || msg.messageType === 'text') && !msg.image && !msg.mediaUrl
+                      ? getEmojiOnlyMeta(msg.text)
+                      : { isEmojiOnly: false };
+
+                    if (emojiMeta.isEmojiOnly) {
+                      return (
+                        <div
+                          className={`emoji-only-message ${isMine ? 'outgoing' : 'incoming'} ${emojiMeta.count === 1 ? 'single-emoji' : 'multi-emoji'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
+                          role="article"
+                          aria-label={`${isMine ? 'You' : (selectedUser.isGroup ? (msg.senderName || 'Pirate') : selectedUser.fullName)}: ${msg.text}`}
+                        >
+                          {/* Status Reply Quote Block */}
+                          {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
+
+                          {/* Quoted Reply Block */}
+                          {msg.replyTo && (
+                            <div
+                              className="msg-quote-box"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleScrollToMessage(msg.replyTo);
+                              }}
+                              role="button"
+                              tabIndex={0}
+                              title="Click to jump to quoted message"
+                            >
+                              <span className="msg-quote-sender">
+                                {typeof msg.replyTo === 'object' && msg.replyTo.senderName
+                                  ? (msg.replyTo.senderId === authUser?._id || msg.replyTo.senderId?._id === authUser?._id ? 'You' : msg.replyTo.senderName)
+                                  : (typeof msg.replyTo === 'object' && msg.replyTo.senderId?.fullName
+                                      ? (msg.replyTo.senderId._id === authUser?._id ? 'You' : msg.replyTo.senderId.fullName)
+                                      : (typeof msg.replyTo === 'object' && msg.replyTo.senderId === authUser?._id ? 'You' : (selectedUser.isGroup ? 'Pirate' : selectedUser.fullName)))}
+                              </span>
+                              <span className="msg-quote-text">
+                                {renderQuoteSnippet(msg.replyTo)}
+                              </span>
+                            </div>
+                          )}
+
+                          {/* Emoji Glyph Container */}
+                          <div className="emoji-glyph-container">
+                            {emojiMeta.emojis.map((emojiChar, eIdx) => {
+                              const animKey = `${msg._id || msg.tempId || index}_${eIdx}`;
+                              const animState = animatingEmojis[animKey];
+                              const defaultAnimClass = getEmojiAnimationClass(emojiChar);
+                              const activeAnimClass = animState?.animClass || '';
+
+                              return (
+                                <span
+                                  key={`${animKey}_${animState?.timestamp || 0}`}
+                                  className={`emoji-glyph ${activeAnimClass}`}
+                                  onClick={(e) => handleEmojiTapAnimate(e, animKey, defaultAnimClass)}
+                                  role="button"
+                                  tabIndex={0}
+                                  aria-label={`Emoji ${emojiChar}`}
+                                >
+                                  {emojiChar}
+                                </span>
+                              );
+                            })}
+                          </div>
+
+                          {/* Subtle Meta Row */}
+                          <div className="emoji-meta-row">
+                            {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
+                            <span className="msg-time-label">
+                              {formatMessageTime(msg.createdAt)}
+                              {msg.editedAt && (
+                                <span className="msg-edited-tag" title={`Edited ${formatMessageTime(msg.editedAt)}`}> edited</span>
+                              )}
+                            </span>
+                            {isMine && (
+                              <span
+                                className={`msg-checks-label ${isSeen ? 'seen' : isDelivered ? 'delivered' : 'sent'}`}
+                                title={isSeen ? 'Seen' : isDelivered ? 'Delivered' : 'Sent (User Offline)'}
+                              >
+                                {isDelivered ? '✓✓' : '✓'}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        className={`msg-bubble ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
+                        role="article"
+                        aria-label={`${isMine ? 'You' : (selectedUser.isGroup ? (msg.senderName || 'Pirate') : selectedUser.fullName)}: ${msg.text}`}
+                      >
+                        {/* 4 Curled Corner Tabs on Parchment Paper */}
+                        <span className="msg-corner-tab tl" aria-hidden="true" />
+                        <span className="msg-corner-tab tr" aria-hidden="true" />
+                        <span className="msg-corner-tab bl" aria-hidden="true" />
+                        <span className="msg-corner-tab br" aria-hidden="true" />
+
+                        {/* Status Reply Quote Block */}
+                        {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
+
+                        {/* Quoted Reply Block */}
+                        {msg.replyTo && (
+                          <div
+                            className="msg-quote-box"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleScrollToMessage(msg.replyTo);
+                            }}
+                            role="button"
+                            tabIndex={0}
+                            title="Click to jump to quoted message"
+                          >
+                            <span className="msg-quote-sender">
+                              {typeof msg.replyTo === 'object' && msg.replyTo.senderName
+                                ? (msg.replyTo.senderId === authUser?._id || msg.replyTo.senderId?._id === authUser?._id ? 'You' : msg.replyTo.senderName)
+                                : (typeof msg.replyTo === 'object' && msg.replyTo.senderId?.fullName
+                                    ? (msg.replyTo.senderId._id === authUser?._id ? 'You' : msg.replyTo.senderId.fullName)
+                                    : (typeof msg.replyTo === 'object' && msg.replyTo.senderId === authUser?._id ? 'You' : (selectedUser.isGroup ? 'Pirate' : selectedUser.fullName)))}
+                            </span>
+                            <span className="msg-quote-text">
+                              {renderQuoteSnippet(msg.replyTo)}
+                            </span>
+                          </div>
+                        )}
+
+                        <span className="msg-text-content">{renderMessageContent(msg)}</span>
+                        <span className="msg-meta-row">
+                          {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
+                          <span className="msg-time-label">
+                            {formatMessageTime(msg.createdAt)}
+                            {msg.editedAt && (
+                              <span className="msg-edited-tag" title={`Edited ${formatMessageTime(msg.editedAt)}`}> edited</span>
+                            )}
+                          </span>
+                          {isMine && (
+                            <span
+                              className={`msg-checks-label ${isSeen ? 'seen' : isDelivered ? 'delivered' : 'sent'}`}
+                              title={isSeen ? 'Seen' : isDelivered ? 'Delivered' : 'Sent (User Offline)'}
+                            >
+                              {isDelivered ? '✓✓' : '✓'}
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })()}
 
                   {/* Reaction Chips Row under the bubble */}
                   {!msg.isDeletedForAll && Boolean(msg.reactions && msg.reactions.length > 0) && (() => {
@@ -1306,7 +3027,10 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                                   e.stopPropagation();
                                   setActiveReactionPopup(isPopupOpen ? null : { msgId: msg._id, emoji: group.emoji, users: group.users });
                                 }}
-                                title={`Reacted by: ${group.users.join(', ')} (Right-click to see pirates)`}
+                                onTouchStart={() => handleChipTouchStart(msg._id, group)}
+                                onTouchEnd={handleChipTouchEnd}
+                                onTouchMove={handleChipTouchEnd}
+                                title={`Reacted by: ${group.users.join(', ')} (Right-click or long-press to see pirates)`}
                                 aria-label={`${group.emoji} ${group.count} reactions`}
                               >
                                 <span className="gl-reaction-emoji">{group.emoji}</span>
@@ -1348,6 +3072,62 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                       </div>
                     );
                   })()}
+
+                  {/* Failed send retry and delete action bar */}
+                  {isMine && (msg.status === 'failed' || msg.failedToSend) && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        marginTop: '4px',
+                        fontSize: '0.75rem',
+                        justifyContent: 'flex-end',
+                        fontFamily: 'Outfit, sans-serif',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          retrySendMessage(msg);
+                        }}
+                        style={{
+                          background: 'rgba(214, 69, 69, 0.25)',
+                          border: '1px solid #D64545',
+                          color: '#FF8A8A',
+                          borderRadius: '12px',
+                          padding: '3px 10px',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px',
+                          fontWeight: 600,
+                        }}
+                        title="Tap to retry sending this message"
+                      >
+                        <span>⚠️ Not sent, tap to retry</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteFailedMessage(msg._id || msg.clientMessageId);
+                        }}
+                        style={{
+                          background: 'rgba(255, 255, 255, 0.08)',
+                          border: '1px solid rgba(255, 255, 255, 0.2)',
+                          color: '#D6BD86',
+                          borderRadius: '12px',
+                          padding: '3px 8px',
+                          cursor: 'pointer',
+                        }}
+                        title="Delete unsent message"
+                      >
+                        🗑️ Delete
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1373,8 +3153,26 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
         })}
       </div>
 
-      {/* ── Floating Scroll-To-Bottom Button ── */}
+      {/* ── Floating Controls: Scroll-To-Bottom & Unread Mention Jump ── */}
       <div style={{ position: 'relative', width: '100%', height: 0, zIndex: 12 }}>
+        {selectedUser?.isGroup && (unreadMentions?.[selectedUser._id] > 0) && firstUnreadMention?.[selectedUser._id] && (
+          <div className="gl-mention-jump-container">
+            <button
+              id="jump-to-mention-btn"
+              type="button"
+              className="gl-mention-jump-btn"
+              onClick={() => handleScrollToMessage(firstUnreadMention[selectedUser._id])}
+              aria-label="Jump to first unread mention"
+              title="Jump to first unread mention"
+            >
+              <span className="gl-mention-jump-icon">@</span>
+              <span className="gl-mention-jump-badge">
+                {unreadMentions[selectedUser._id] > 99 ? '99+' : unreadMentions[selectedUser._id]}
+              </span>
+            </button>
+          </div>
+        )}
+
         {showScrollBottom && (
           <div className="gl-scroll-bottom-container">
             <button
@@ -1398,6 +3196,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
           </div>
         )}
       </div>
+      </div>
 
       {/* ── Reply Preview Bar (above Composer) ── */}
       {replyingTo && (
@@ -1413,7 +3212,15 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
               <span className="gl-reply-preview-snippet">
                 {replyingTo.text
                   ? (replyingTo.text.length > 60 ? replyingTo.text.slice(0, 60) + '...' : replyingTo.text)
-                  : (replyingTo.image ? '📷 Photo' : '')}
+                  : (replyingTo.messageType === 'audio'
+                      ? `🎤 Voice message (${formatVoiceDuration(replyingTo.duration || 0)})`
+                      : (replyingTo.messageType === 'image' || replyingTo.image
+                          ? '📷 Photo'
+                          : (replyingTo.messageType === 'video'
+                              ? '🎥 Video'
+                              : (replyingTo.messageType === 'document'
+                                  ? `📄 ${replyingTo.fileName || 'Document'}`
+                                  : ''))))}
               </span>
             </div>
           </div>
@@ -1435,11 +3242,17 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
           <div className="gl-edit-preview-left">
             <span className="gl-edit-preview-icon" aria-hidden="true">✏️</span>
             <div className="gl-edit-preview-content">
-              <span className="gl-edit-preview-title">Editing message</span>
+              <span className="gl-edit-preview-title">Editing caption/message</span>
               <span className="gl-edit-preview-snippet">
                 {editingMsg.text
                   ? (editingMsg.text.length > 60 ? editingMsg.text.slice(0, 60) + '...' : editingMsg.text)
-                  : (editingMsg.image ? '📷 Caption' : '')}
+                  : (editingMsg.messageType === 'image' || editingMsg.image
+                      ? '📷 Add Caption'
+                      : (editingMsg.messageType === 'video'
+                          ? '🎥 Add Caption'
+                          : (editingMsg.messageType === 'document'
+                              ? `📄 ${editingMsg.fileName || 'Document'}`
+                              : '')))}
               </span>
             </div>
           </div>
@@ -1457,89 +3270,328 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
 
       {/* ── Message Composer (Floating Aged Parchment Bar) ── */}
       <div className="gl-composer" style={{ position: 'relative', zIndex: 10 }}>
-        {/* Emoji Picker Popover */}
-        {showEmojiPicker && (
+        {isBlockedByMe ? (
           <div
-            ref={emojiPickerRef}
-            className="gl-emoji-picker-popover"
-            onClick={(e) => e.stopPropagation()}
+            id="composer-blocked-notice"
+            style={{
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '14px',
+              padding: '12px 18px',
+              background: 'rgba(18, 10, 10, 0.95)',
+              border: '1.5px solid rgba(231, 76, 60, 0.5)',
+              borderRadius: '12px',
+              color: '#F2D477',
+              boxShadow: '0 4px 16px rgba(0,0,0,0.5)',
+            }}
           >
-            <EmojiPicker
-              theme={Theme.DARK}
-              onEmojiClick={handleEmojiClick}
-              lazyLoadEmojis={true}
-              searchPlaceHolder="Search pirate emojis..."
-              width={320}
-              height={390}
-            />
+            <span style={{ fontSize: '1.25rem' }}>🚫</span>
+            <span style={{ fontSize: '0.86rem', fontWeight: 600, color: '#FFF7E6', fontFamily: 'Outfit, sans-serif' }}>
+              You have blocked this pirate. Unblock to send messages.
+            </span>
+            <button
+              type="button"
+              id="composer-unblock-btn"
+              onClick={() => unblockUser(selectedUser._id)}
+              style={{
+                background: 'linear-gradient(135deg, #8C1821 0%, #C72B32 100%)',
+                border: '1.5px solid #F2D477',
+                color: '#FFF7E6',
+                borderRadius: '6px',
+                padding: '6px 14px',
+                fontSize: '0.8rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+                fontFamily: 'Cinzel, serif',
+                letterSpacing: '0.04em',
+                boxShadow: '0 2px 8px rgba(140,24,33,0.5)',
+              }}
+            >
+              Unblock
+            </button>
           </div>
+        ) : isRecording ? (
+          <div className="gl-composer-recording-bar">
+            <div className="gl-recording-indicator-wrap">
+              <span className="gl-recording-pulse-dot" aria-hidden="true" />
+              <span className="gl-recording-timer">
+                {formatVoiceDuration(recordingSeconds)}
+              </span>
+              <span className="gl-recording-status-text">
+                {isSlideCancelling ? '‹ Release to cancel' : 'Recording voice message...'}
+              </span>
+            </div>
+
+            <div className="gl-recording-actions">
+              <button
+                type="button"
+                id="cancel-recording-btn"
+                className="gl-recording-cancel-btn"
+                onClick={cancelRecording}
+                title="Discard recording"
+                aria-label="Discard recording"
+              >
+                🗑️
+              </button>
+              <button
+                type="button"
+                id="send-recording-btn"
+                className="gl-recording-send-btn"
+                onClick={stopRecording}
+                title="Send voice message"
+                aria-label="Send voice message"
+                disabled={isUploadingAudio}
+              >
+                <PaperPlaneSVG />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Emoji Picker Popover */}
+            {showEmojiPicker && (
+              <div
+                ref={emojiPickerRef}
+                className="gl-emoji-picker-popover"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <Suspense fallback={<div style={{ padding: '24px', textAlign: 'center', color: '#D4A72C' }}>⚓ Loading pirate emojis...</div>}>
+                  <EmojiPicker
+                    theme={Theme.DARK}
+                    emojiStyle={EmojiStyle.NATIVE}
+                    onEmojiClick={handleEmojiClick}
+                    lazyLoadEmojis={true}
+                    searchPlaceHolder="Search pirate emojis..."
+                    width={typeof window !== 'undefined' && window.innerWidth < 420 ? '100%' : 320}
+                    height={380}
+                  />
+                </Suspense>
+              </div>
+            )}
+
+            {/* Mention Autocomplete Dropdown (Crews only) */}
+            {showMentionDropdown && mentionCandidates.length > 0 && (
+              <div
+                className="gl-mention-dropdown"
+                role="listbox"
+                aria-label="Crew members mention suggestions"
+                onMouseDown={(e) => e.preventDefault()}
+              >
+                <div className="gl-mention-dropdown-header">
+                  <span className="font-cinzel" style={{ fontSize: '0.72rem', color: '#D4A72C', fontWeight: 700 }}>
+                    🏴‍☠️ MENTION PIRATES
+                  </span>
+                  <span className="gl-mention-dropdown-count">{mentionCandidates.length}</span>
+                </div>
+                <div className="gl-mention-dropdown-list">
+                  {mentionCandidates.map((candidate, idx) => {
+                    const isSelected = idx === mentionActiveIndex;
+                    return (
+                      <div
+                        key={candidate._id}
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`gl-mention-dropdown-item ${isSelected ? 'active' : ''}`}
+                        onClick={() => handleSelectMention(candidate)}
+                        onMouseEnter={() => setMentionActiveIndex(idx)}
+                      >
+                        {candidate.isEveryone ? (
+                          <div className="gl-mention-avatar-everyone">
+                            <span>📢</span>
+                          </div>
+                        ) : candidate.profilePic ? (
+                          <img
+                            src={candidate.profilePic}
+                            alt=""
+                            className="gl-mention-avatar-img"
+                          />
+                        ) : (
+                          <div className="gl-mention-avatar-placeholder">
+                            {(candidate.fullName || 'P').charAt(0).toUpperCase()}
+                          </div>
+                        )}
+
+                        <div className="gl-mention-item-info">
+                          <span className="gl-mention-item-name">
+                            {candidate.isEveryone ? '@everyone' : candidate.fullName}
+                          </span>
+                          <span className="gl-mention-item-role">
+                            {candidate.role || 'Crewmate'}
+                          </span>
+                        </div>
+
+                        {isSelected && (
+                          <span className="gl-mention-item-hint">↵</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Attachment Button & Menu (Photos/Videos, Documents) */}
+            <div className="gl-composer-attach-wrapper" ref={attachMenuRef} style={{ position: 'relative' }}>
+              <button
+                id="chat-attach-btn"
+                type="button"
+                className={`gl-composer-upload-btn ${showAttachMenu ? 'active' : ''}`}
+                onClick={() => setShowAttachMenu((prev) => !prev)}
+                aria-label="Attach files"
+                title="Attach cargo (Photos, Videos, Documents)"
+                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+              >
+                <PaperclipSVG />
+              </button>
+
+              {showAttachMenu && (
+                <>
+                  {/* Mobile Backdrop for bottom sheet */}
+                  <div
+                    className="gl-attach-menu-backdrop"
+                    onClick={() => setShowAttachMenu(false)}
+                  />
+
+                  <div className="gl-attach-menu" role="menu">
+                    <button
+                      type="button"
+                      id="attach-photos-btn"
+                      className="gl-attach-menu-item"
+                      onClick={() => {
+                        setShowAttachMenu(false);
+                        photoVideoInputRef.current?.click();
+                      }}
+                      role="menuitem"
+                    >
+                      <span className="gl-attach-item-icon">📷</span>
+                      <div className="gl-attach-item-text">
+                        <span className="gl-attach-item-title">Photos & Videos</span>
+                        <span className="gl-attach-item-sub">Images (10MB), Videos (25MB)</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="attach-docs-btn"
+                      className="gl-attach-menu-item"
+                      onClick={() => {
+                        setShowAttachMenu(false);
+                        documentInputRef.current?.click();
+                      }}
+                      role="menuitem"
+                    >
+                      <span className="gl-attach-item-icon">📄</span>
+                      <div className="gl-attach-item-text">
+                        <span className="gl-attach-item-title">Document</span>
+                        <span className="gl-attach-item-sub">PDF, DOC, XLS, ZIP (20MB)</span>
+                      </div>
+                    </button>
+                  </div>
+                </>
+              )}
+
+              {/* Hidden inputs for multi-file selection */}
+              <input
+                ref={photoVideoInputRef}
+                id="chat-media-input"
+                type="file"
+                multiple
+                accept="image/*,video/*"
+                style={{ display: 'none' }}
+                onChange={handleFilesSelected}
+              />
+              <input
+                ref={documentInputRef}
+                id="chat-document-input"
+                type="file"
+                multiple
+                accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip"
+                style={{ display: 'none' }}
+                onChange={handleFilesSelected}
+              />
+            </div>
+
+            {/* Smiley / Emoji Button */}
+            <button
+              ref={emojiBtnRef}
+              id="chat-emoji-btn"
+              type="button"
+              className={`gl-composer-emoji-btn ${showEmojiPicker ? 'active' : ''}`}
+              onClick={() => setShowEmojiPicker((prev) => !prev)}
+              aria-label="Choose emoji"
+              title="Choose emoji"
+            >
+              <SmileySVG />
+            </button>
+
+            {/* Text input */}
+            <input
+              ref={inputRef}
+              id="message-input"
+              type="text"
+              className="gl-composer-input"
+              placeholder={selectedUser?.isGroup ? "Type a message... (type @ to mention)" : "Type a message..."}
+              value={input}
+              onChange={handleInputChange}
+              onClick={(e) => {
+                cursorPositionRef.current = {
+                  start: e.target.selectionStart,
+                  end: e.target.selectionEnd,
+                };
+                checkMentionTrigger(e.target.value, e.target.selectionStart);
+              }}
+              onKeyUp={(e) => {
+                cursorPositionRef.current = {
+                  start: e.target.selectionStart,
+                  end: e.target.selectionEnd,
+                };
+                checkMentionTrigger(e.target.value, e.target.selectionStart);
+              }}
+              onSelect={(e) => {
+                cursorPositionRef.current = {
+                  start: e.target.selectionStart,
+                  end: e.target.selectionEnd,
+                };
+              }}
+              onKeyDown={handleInputKeyDown}
+              aria-label="Type a message"
+            />
+
+            {/* Voice Microphone Icon (Desktop Click, Mobile Press & Hold) */}
+            <button
+              type="button"
+              id="chat-mic-btn"
+              className="gl-composer-mic-btn"
+              aria-label="Voice message (click or hold to record)"
+              title="Voice message (click or hold to record)"
+              onClick={startRecording}
+              onTouchStart={handleMicTouchStart}
+              onTouchMove={handleMicTouchMove}
+              onTouchEnd={handleMicTouchEnd}
+              onTouchCancel={handleMicTouchCancel}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2C1810" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                <line x1="12" y1="19" x2="12" y2="23"/>
+                <line x1="8" y1="23" x2="16" y2="23"/>
+              </svg>
+            </button>
+
+            {/* Circular Crimson Send Button */}
+            <button
+              id="send-message-btn"
+              className="gl-send-btn"
+              onClick={handleSendMessage}
+              aria-label="Send message"
+              title="Send"
+            >
+              <PaperPlaneSVG />
+            </button>
+          </>
         )}
-
-        {/* Gallery Image Attachment */}
-        <label htmlFor="chat-image-upload" className="gl-composer-upload-btn" title="Share image">
-          <GallerySVG />
-        </label>
-        <input
-          id="chat-image-upload"
-          type="file"
-          accept="image/png, image/jpg, image/jpeg"
-          hidden
-          onChange={handleSendImage}
-          aria-label="Upload image"
-        />
-
-        {/* Smiley / Emoji Button */}
-        <button
-          ref={emojiBtnRef}
-          id="chat-emoji-btn"
-          type="button"
-          className={`gl-composer-emoji-btn ${showEmojiPicker ? 'active' : ''}`}
-          onClick={() => setShowEmojiPicker((prev) => !prev)}
-          aria-label="Choose emoji"
-          title="Choose emoji"
-        >
-          <SmileySVG />
-        </button>
-
-        {/* Text input */}
-        <input
-          ref={inputRef}
-          id="message-input"
-          type="text"
-          className="gl-composer-input"
-          placeholder="Type a message..."
-          value={input}
-          onChange={handleInputChange}
-          onKeyDown={e => e.key === 'Enter' && !e.shiftKey && handleSendMessage(e)}
-          aria-label="Type a message"
-        />
-
-        {/* Voice Microphone Icon */}
-        <button
-          type="button"
-          className="gl-composer-mic-btn"
-          aria-label="Voice message"
-          title="Voice message"
-          onClick={() => toast('Voice recording ready', { icon: '🎙️' })}
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2C1810" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
-            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-            <line x1="12" y1="19" x2="12" y2="23"/>
-            <line x1="8" y1="23" x2="16" y2="23"/>
-          </svg>
-        </button>
-
-        {/* Circular Crimson Send Button */}
-        <button
-          id="send-message-btn"
-          className="gl-send-btn"
-          onClick={handleSendMessage}
-          aria-label="Send message"
-          title="Send"
-        >
-          <PaperPlaneSVG />
-        </button>
       </div>
 
       {/* ── One Piece Themed Forward Message Modal ── */}
@@ -1590,7 +3642,15 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
               <span className="gl-forward-preview-text">
                 {forwardingMsg.text
                   ? (forwardingMsg.text.length > 70 ? forwardingMsg.text.slice(0, 70) + '...' : forwardingMsg.text)
-                  : (forwardingMsg.image ? '📷 Photo' : 'Message')}
+                  : (forwardingMsg.messageType === 'audio'
+                      ? `🎤 Voice message (${formatVoiceDuration(forwardingMsg.duration || 0)})`
+                      : (forwardingMsg.messageType === 'image' || forwardingMsg.image
+                          ? '📷 Photo'
+                          : (forwardingMsg.messageType === 'video'
+                              ? '🎥 Video'
+                              : (forwardingMsg.messageType === 'document'
+                                  ? `📄 ${forwardingMsg.fileName || 'Document'}`
+                                  : 'Message'))))}
               </span>
             </div>
 
@@ -1757,7 +3817,15 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
                 <span className="gl-delete-preview-snippet">
                   {deletingMsg.text
                     ? (deletingMsg.text.length > 70 ? deletingMsg.text.slice(0, 70) + '...' : deletingMsg.text)
-                    : (deletingMsg.image ? '📷 Photo' : 'Message')}
+                    : (deletingMsg.messageType === 'audio'
+                        ? `🎤 Voice message (${formatVoiceDuration(deletingMsg.duration || 0)})`
+                        : (deletingMsg.messageType === 'image' || deletingMsg.image
+                            ? '📷 Photo'
+                            : (deletingMsg.messageType === 'video'
+                                ? '🎥 Video'
+                                : (deletingMsg.messageType === 'document'
+                                    ? `📄 ${deletingMsg.fileName || 'Document'}`
+                                    : 'Message'))))}
                 </span>
               </div>
 
@@ -1797,6 +3865,289 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen }) => {
           </div>
         );
       })()}
+
+      {/* ── One Piece Themed Message Info Modal (PART B) ── */}
+      {messageInfoModalMsg && (
+        <div
+          className="gl-modal-overlay gl-msg-info-overlay"
+          onClick={() => {
+            setMessageInfoModalMsg(null);
+            setMessageInfoData(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="gl-msg-info-title"
+        >
+          <div
+            className="gl-modal-card gl-msg-info-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Mobile Sheet Drag Handle */}
+            <div className="gl-sheet-handle-bar" aria-hidden="true" />
+
+            {/* Modal Header */}
+            <div className="gl-modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '1.2rem' }}>📜</span>
+                <h3 id="gl-msg-info-title" className="gl-modal-title">
+                  Message Info
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="gl-modal-close"
+                onClick={() => {
+                  setMessageInfoModalMsg(null);
+                  setMessageInfoData(null);
+                }}
+                aria-label="Close message info"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Message Preview Box */}
+            <div className="gl-msg-info-preview-box">
+              <div className="gl-msg-info-bubble-preview">
+                {messageInfoModalMsg.mediaUrl && (
+                  <div style={{ marginBottom: '6px' }}>
+                    {messageInfoModalMsg.messageType === 'image' && (
+                      <img
+                        src={messageInfoModalMsg.mediaUrl}
+                        alt="Photo preview"
+                        style={{ maxHeight: '110px', borderRadius: '4px', objectFit: 'cover' }}
+                      />
+                    )}
+                    {messageInfoModalMsg.messageType === 'video' && (
+                      <div style={{ fontSize: '0.8rem', color: '#F2D477' }}>🎥 Video</div>
+                    )}
+                    {messageInfoModalMsg.messageType === 'document' && (
+                      <div style={{ fontSize: '0.8rem', color: '#F2D477' }}>
+                        📄 {messageInfoModalMsg.fileName || 'Document'}
+                      </div>
+                    )}
+                    {messageInfoModalMsg.messageType === 'audio' && (
+                      <div style={{ fontSize: '0.8rem', color: '#F2D477' }}>
+                        🎤 Voice message ({formatVoiceDuration(messageInfoModalMsg.duration || 0)})
+                      </div>
+                    )}
+                  </div>
+                )}
+                {messageInfoModalMsg.text && (
+                  <div className="gl-msg-info-text">
+                    {renderMessageContent(messageInfoModalMsg)}
+                  </div>
+                )}
+                <div className="gl-msg-info-sent-at">
+                  ⚓ Sent: {formatReceiptTime(messageInfoModalMsg.createdAt)}
+                </div>
+              </div>
+            </div>
+
+            {/* Body: Loading or Info Data */}
+            <div className="gl-msg-info-body">
+              {isLoadingInfo ? (
+                <div style={{ textAlign: 'center', padding: '30px 10px', color: '#D6BD86' }}>
+                  <div className="gl-spin-helm" style={{ fontSize: '1.8rem', marginBottom: '8px' }}>⚓</div>
+                  <p style={{ margin: 0, fontStyle: 'italic', fontSize: '0.85rem' }}>Reading the log pose...</p>
+                </div>
+              ) : !messageInfoData ? (
+                <div style={{ textAlign: 'center', padding: '24px 10px', color: 'var(--text-muted)' }}>
+                  Failed to load message details.
+                </div>
+              ) : !messageInfoData.isCrew ? (
+                /* 1-to-1 Chat Info */
+                <div className="gl-receipts-1to1-list">
+                  <div className="gl-receipt-row">
+                    <div className="gl-receipt-icon read">✓✓</div>
+                    <div className="gl-receipt-details">
+                      <span className="gl-receipt-label">Read</span>
+                      <span className="gl-receipt-time">
+                        {messageInfoData.readAt ? formatReceiptTime(messageInfoData.readAt) : 'Not read yet'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="gl-receipt-divider" />
+
+                  <div className="gl-receipt-row">
+                    <div className={`gl-receipt-icon ${messageInfoData.delivered ? 'delivered' : 'pending'}`}>
+                      {messageInfoData.delivered ? '✓✓' : '✓'}
+                    </div>
+                    <div className="gl-receipt-details">
+                      <span className="gl-receipt-label">Delivered</span>
+                      <span className="gl-receipt-time">
+                        {messageInfoData.deliveredAt ? formatReceiptTime(messageInfoData.deliveredAt) : 'Not delivered yet'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                /* Crew Chat Info: Read by, Delivered to, Not delivered yet */
+                <div className="gl-crew-receipts-container">
+                  {/* Read by */}
+                  <div className="gl-receipt-section">
+                    <div className="gl-receipt-section-header">
+                      <span className="gl-receipt-section-icon read">✓✓</span>
+                      <span className="gl-receipt-section-title">
+                        Read by ({messageInfoData.readBy?.length || 0})
+                      </span>
+                    </div>
+                    <div className="gl-receipt-members-list">
+                      {messageInfoData.readBy && messageInfoData.readBy.length > 0 ? (
+                        messageInfoData.readBy.map((entry, idx) => (
+                          <div key={idx} className="gl-receipt-member-item">
+                            <div className="gl-receipt-member-avatar-slot">
+                              {entry.user?.profilePic ? (
+                                <img src={entry.user.profilePic} alt="" className="gl-receipt-avatar" />
+                              ) : (
+                                <div className="gl-receipt-avatar-placeholder">
+                                  {(entry.user?.fullName || 'P').charAt(0).toUpperCase()}
+                                </div>
+                              )}
+                            </div>
+                            <div className="gl-receipt-member-info">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                <span className="gl-receipt-member-name">{entry.user?.fullName || 'Crewmate'}</span>
+                                {entry.role && <span className="gl-receipt-role-tag">{entry.role}</span>}
+                              </div>
+                              <span className="gl-receipt-timestamp">{formatReceiptTime(entry.time)}</span>
+                            </div>
+                          </div>
+                        ))
+                      ) : (
+                        <p className="gl-receipt-empty-note">No crewmates have read this yet</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Delivered to */}
+                  <div className="gl-receipt-section">
+                    <div className="gl-receipt-section-header">
+                      <span className="gl-receipt-section-icon delivered">✓✓</span>
+                      <span className="gl-receipt-section-title">
+                        Delivered to ({messageInfoData.deliveredTo?.length || 0})
+                      </span>
+                    </div>
+                    <div className="gl-receipt-members-list">
+                      {messageInfoData.deliveredTo && messageInfoData.deliveredTo.length > 0 ? (
+                        messageInfoData.deliveredTo.map((entry, idx) => (
+                          <div key={idx} className="gl-receipt-member-item">
+                            <div className="gl-receipt-member-avatar-slot">
+                              {entry.user?.profilePic ? (
+                                <img src={entry.user.profilePic} alt="" className="gl-receipt-avatar" />
+                              ) : (
+                                <div className="gl-receipt-avatar-placeholder">
+                                  {(entry.user?.fullName || 'P').charAt(0).toUpperCase()}
+                                </div>
+                              )}
+                            </div>
+                            <div className="gl-receipt-member-info">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                <span className="gl-receipt-member-name">{entry.user?.fullName || 'Crewmate'}</span>
+                                {entry.role && <span className="gl-receipt-role-tag">{entry.role}</span>}
+                              </div>
+                              <span className="gl-receipt-timestamp">{formatReceiptTime(entry.time)}</span>
+                            </div>
+                          </div>
+                        ))
+                      ) : (
+                        <p className="gl-receipt-empty-note">No other crewmates delivered to yet</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Not delivered yet */}
+                  <div className="gl-receipt-section">
+                    <div className="gl-receipt-section-header">
+                      <span className="gl-receipt-section-icon pending">⏳</span>
+                      <span className="gl-receipt-section-title">
+                        Not delivered yet ({messageInfoData.notDelivered?.length || 0})
+                      </span>
+                    </div>
+                    <div className="gl-receipt-members-list">
+                      {messageInfoData.notDelivered && messageInfoData.notDelivered.length > 0 ? (
+                        messageInfoData.notDelivered.map((entry, idx) => (
+                          <div key={idx} className="gl-receipt-member-item">
+                            <div className="gl-receipt-member-avatar-slot">
+                              {entry.user?.profilePic ? (
+                                <img src={entry.user.profilePic} alt="" className="gl-receipt-avatar" />
+                              ) : (
+                                <div className="gl-receipt-avatar-placeholder">
+                                  {(entry.user?.fullName || 'P').charAt(0).toUpperCase()}
+                                </div>
+                              )}
+                            </div>
+                            <div className="gl-receipt-member-info">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                <span className="gl-receipt-member-name">{entry.user?.fullName || 'Crewmate'}</span>
+                                {entry.role && <span className="gl-receipt-role-tag">{entry.role}</span>}
+                              </div>
+                              <span className="gl-receipt-timestamp" style={{ fontStyle: 'italic', color: '#8E9EAB' }}>
+                                Awaiting arrival in port...
+                              </span>
+                            </div>
+                          </div>
+                        ))
+                      ) : (
+                        <p className="gl-receipt-empty-note" style={{ color: '#68D391' }}>
+                          ✓ Delivered to all eligible crewmates aboard!
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Media Preview & Direct Upload Modal ── */}
+      <Suspense fallback={null}>
+        <MediaPreviewModal
+          isOpen={isPreviewModalOpen}
+          initialFiles={previewFiles}
+          onClose={() => {
+            setIsPreviewModalOpen(false);
+            setPreviewFiles([]);
+          }}
+          onSend={handleSendMediaBatch}
+          backendAxios={axios}
+        />
+      </Suspense>
+
+      {/* ── Full-screen Media Viewer (Lightbox) ── */}
+      <Suspense fallback={null}>
+        <MediaViewerModal
+          isOpen={viewerState.isOpen}
+          mediaList={chatMediaList}
+          initialIndex={viewerState.initialIndex}
+          onClose={() => setViewerState({ isOpen: false, initialIndex: 0 })}
+        />
+      </Suspense>
+
+      {/* ── Block Pirate Confirmation Dialog ── */}
+      <Suspense fallback={null}>
+        <BlockConfirmModal
+          isOpen={Boolean(confirmBlockUser)}
+          onClose={() => setConfirmBlockUser(null)}
+          targetUser={confirmBlockUser}
+          onConfirm={async (user) => {
+            await blockUser(user._id);
+          }}
+        />
+      </Suspense>
+
+      {/* ── Report Pirate or Message Dialog ── */}
+      <Suspense fallback={null}>
+        <ReportModal
+          isOpen={Boolean(reportTarget)}
+          onClose={() => setReportTarget(null)}
+          targetUser={reportTarget?.targetUser}
+          messageId={reportTarget?.messageId}
+        />
+      </Suspense>
     </div>
   );
 };

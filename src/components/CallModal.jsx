@@ -12,6 +12,7 @@ const CallModal = () => {
     isMuted,
     isVideoOff,
     localStream,
+    remoteStream,
     acceptCall,
     rejectCall,
     endCall,
@@ -20,6 +21,7 @@ const CallModal = () => {
   } = useContext(CallContext);
 
   const localVideoRef = useRef(null);
+  const remoteVideoRef = useRef(null);
 
   useEffect(() => {
     if (localVideoRef.current && localStream) {
@@ -27,12 +29,19 @@ const CallModal = () => {
     }
   }, [localStream, callState]);
 
+  useEffect(() => {
+    if (remoteVideoRef.current && remoteStream) {
+      remoteVideoRef.current.srcObject = remoteStream;
+    }
+  }, [remoteStream, callState]);
+
   if (callState === 'idle') return null;
 
   const targetUser = callState === 'incoming' ? caller : recipient;
 
   return (
     <div
+      className="gl-call-modal-overlay"
       style={{
         position: 'fixed',
         inset: 0,
@@ -43,24 +52,26 @@ const CallModal = () => {
         backgroundColor: 'rgba(3, 9, 18, 0.85)',
         backdropFilter: 'blur(10px)',
         WebkitBackdropFilter: 'blur(10px)',
-        padding: '16px',
+        padding: '12px',
         animation: 'fadeInModal 0.25s ease',
       }}
     >
       <div
+        className="gl-call-modal-card"
         style={{
           width: '100%',
           maxWidth: callType === 'video' && callState === 'connected' ? '680px' : '420px',
+          maxHeight: '92dvh',
+          overflowY: 'auto',
           background: 'linear-gradient(145deg, #0A1E35 0%, #061426 60%, #030A14 100%)',
           border: '2px solid #D4A72C',
           borderRadius: '24px',
           boxShadow: '0 12px 40px rgba(0, 0, 0, 0.9), 0 0 24px rgba(212, 167, 44, 0.35)',
-          padding: '28px 24px',
+          padding: '24px 18px',
           display: 'flex',
           flexDirection: 'column',
           alignItems: 'center',
           position: 'relative',
-          overflow: 'hidden',
         }}
       >
         {/* Ornate Gold Header Badge */}
@@ -96,7 +107,7 @@ const CallModal = () => {
           <div
             style={{
               width: '100%',
-              height: '320px',
+              height: '340px',
               borderRadius: '16px',
               overflow: 'hidden',
               backgroundColor: '#02060D',
@@ -108,17 +119,16 @@ const CallModal = () => {
               justifyContent: 'center',
             }}
           >
-            {localStream && !isVideoOff ? (
+            {/* Main Remote Video (Receiver's Face) */}
+            {remoteStream ? (
               <video
-                ref={localVideoRef}
+                ref={remoteVideoRef}
                 autoPlay
                 playsInline
-                muted
                 style={{
                   width: '100%',
                   height: '100%',
                   objectFit: 'cover',
-                  transform: 'scaleX(-1)',
                 }}
               />
             ) : (
@@ -128,9 +138,11 @@ const CallModal = () => {
                   alt={targetUser?.fullName}
                   style={{ width: '80px', height: '80px', borderRadius: '50%', border: '2px solid #D4A72C', marginBottom: '8px' }}
                 />
-                <p style={{ margin: 0, fontSize: '0.85rem' }}>Camera is muted</p>
+                <p style={{ margin: 0, fontSize: '0.85rem' }}>Waiting for {targetUser?.fullName}'s video...</p>
               </div>
             )}
+
+            {/* Remote user label badge */}
             <div
               style={{
                 position: 'absolute',
@@ -142,9 +154,76 @@ const CallModal = () => {
                 border: '1px solid #D4A72C',
                 color: '#FFF7E6',
                 fontSize: '0.75rem',
+                zIndex: 10,
               }}
             >
               {targetUser?.fullName}
+            </div>
+
+            {/* Inset Picture-in-Picture: Local Video (Your Face) */}
+            <div
+              style={{
+                position: 'absolute',
+                top: '12px',
+                right: '12px',
+                width: '100px',
+                height: '135px',
+                borderRadius: '12px',
+                overflow: 'hidden',
+                backgroundColor: '#0A1E35',
+                border: '1.5px solid #F5D37B',
+                boxShadow: '0 4px 14px rgba(0, 0, 0, 0.7)',
+                zIndex: 20,
+              }}
+            >
+              {localStream && !isVideoOff ? (
+                <video
+                  ref={localVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'cover',
+                    transform: 'scaleX(-1)',
+                  }}
+                />
+              ) : (
+                <div
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    backgroundColor: 'rgba(6, 17, 31, 0.95)',
+                    color: '#D4A72C',
+                    fontSize: '0.65rem',
+                    textAlign: 'center',
+                    padding: '4px',
+                  }}
+                >
+                  <span style={{ fontSize: '1.1rem', marginBottom: '2px' }}>📷</span>
+                  Off
+                </div>
+              )}
+              <div
+                style={{
+                  position: 'absolute',
+                  bottom: '2px',
+                  left: '4px',
+                  right: '4px',
+                  fontSize: '0.62rem',
+                  color: '#FFF7E6',
+                  textAlign: 'center',
+                  background: 'rgba(0,0,0,0.6)',
+                  borderRadius: '4px',
+                }}
+              >
+                You
+              </div>
             </div>
           </div>
         )}

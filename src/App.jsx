@@ -1,17 +1,26 @@
-import React, { useContext } from 'react'
-import { Navigate, Route, Routes } from 'react-router-dom'
-import HomePage from './pages/HomePage'
-import LoginPage from './pages/LoginPage'
-import ProfilePage from './pages/ProfilePage'
-import { Toaster } from 'react-hot-toast'
-import { AuthContext } from '../context/AuthContext'
-import CallModal from './components/CallModal'
+import React, { useContext, lazy, Suspense } from 'react';
+import { Navigate, Route, Routes } from 'react-router-dom';
+import HomePage from './pages/HomePage';
+import LoginPage from './pages/LoginPage';
+import ProfilePage from './pages/ProfilePage';
+import { Toaster } from 'react-hot-toast';
+import { AuthContext } from '../context/AuthContext';
+import OnlineOfflineBanner from './components/OnlineOfflineBanner';
+import ErrorBoundary from './components/ErrorBoundary';
+
+const CallModal = lazy(() => import('./components/CallModal'));
 
 const App = () => {
-  const { authUser } = useContext(AuthContext)
+  const { authUser, socket } = useContext(AuthContext);
+
   return (
     <div style={{ minHeight: '100vh', position: 'relative' }}>
-      <CallModal />
+      <OnlineOfflineBanner socket={socket} />
+      <ErrorBoundary compact={true}>
+        <Suspense fallback={null}>
+          <CallModal />
+        </Suspense>
+      </ErrorBoundary>
       <Toaster
         position="top-right"
         toastOptions={{
@@ -38,7 +47,7 @@ const App = () => {
         </Routes>
       </div>
     </div>
-  )
-}
+  );
+};
 
-export default App
+export default App;

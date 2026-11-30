@@ -9,9 +9,13 @@
     "lint": "eslint .",
     "preview": "vite preview"
   },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.13",
     "axios": "^1.12.2",
+    "browser-image-compression": "^2.0.2",
     "emoji-picker-react": "^5.0.0",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",

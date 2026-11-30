@@ -8,4 +8,19 @@ export default defineConfig({
     react(), 
     tailwindcss()
   ],
+  esbuild: {
+    drop: ['console', 'debugger']
+  },
+  build: {
+    sourcemap: false,
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          vendor: ['react', 'react-dom', 'react-router-dom', 'axios'],
+          socket: ['socket.io-client'],
+        }
+      }
+    }
+  }
 })

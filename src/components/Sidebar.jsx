@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useRef, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import assets from '../assets/assets';
 import { useNavigate } from 'react-router-dom';
@@ -6,6 +6,13 @@ import { AuthContext } from '../../context/AuthContext';
 import { ChatContext } from '../../context/ChatContext';
 import { formatPresence, formatChatTime, formatMessagePreview } from '../lib/utils';
 import toast from 'react-hot-toast';
+import ErrorBoundary from './ErrorBoundary';
+
+const PrivacySettingsModal = lazy(() => import('./PrivacySettingsModal').then(m => ({ default: m.PrivacySettingsModal })));
+const BlockConfirmModal = lazy(() => import('./BlockConfirmModal').then(m => ({ default: m.BlockConfirmModal })));
+const StarredMessagesModal = lazy(() => import('./StarredMessagesModal').then(m => ({ default: m.StarredMessagesModal })));
+const StatusComposerModal = lazy(() => import('./StatusComposerModal').then(m => ({ default: m.StatusComposerModal })));
+const StatusViewerModal = lazy(() => import('./StatusViewerModal').then(m => ({ default: m.StatusViewerModal })));
 
 /* ── Straw Hat Jolly Roger SVG Emblem ── */
 const StrawHatJollyRogerSVG = ({ size = 38 }) => (
@@ -102,6 +109,10 @@ const Sidebar = () => {
     getUsers, users, allUsers, getAllUsers, toggleFollowUser,
     crews, createCrew, selectedUser, setSelectedUser,
     unseenMessages, setUnseenMessages, lastMessages, typingUsers,
+    unreadMentions, setUnreadMentions,
+    blockedUsers, blockUser, unblockUser,
+    searchGlobal, setTargetJumpMessageId,
+    statusFeed
   } = useContext(ChatContext);
 
   const { logout, onlineUsers, authUser, axios } = useContext(AuthContext);
@@ -116,7 +127,143 @@ const Sidebar = () => {
   const [selectedCrewmates, setSelectedCrewmates] = useState([]);
   const [crewEmblem, setCrewEmblem] = useState('🏴‍☠️');
   const [isSubmittingCrew, setIsSubmittingCrew] = useState(false);
+  const [showPrivacySettings, setShowPrivacySettings] = useState(false);
+  const [showStarredModal, setShowStarredModal] = useState(false);
+  const [showStatusComposer, setShowStatusComposer] = useState(false);
+  const [statusViewerState, setStatusViewerState] = useState({ isOpen: false, userIndex: 0, statusIndex: 0 });
+  const [showViewedUpdates, setShowViewedUpdates] = useState(true);
+  const [confirmBlockUser, setConfirmBlockUser] = useState(null);
+  const [chatContextMenu, setChatContextMenu] = useState(null); // { user, x, y }
+  const [globalSearchMessages, setGlobalSearchMessages] = useState([]);
+  const [isGlobalSearching, setIsGlobalSearching] = useState(false);
+  const [globalSearchError, setGlobalSearchError] = useState(null);
+  const globalSearchAbortCtrlRef = useRef(null);
+  const globalSearchDebounceTimerRef = useRef(null);
   const navigate = useNavigate();
+
+  // Memoized bundles for status viewer modal
+  const viewerBundles = React.useMemo(() => {
+    const list = [];
+    if (statusFeed?.myStatuses?.length > 0) {
+      list.push({
+        user: authUser,
+        statuses: statusFeed.myStatuses,
+        isMe: true
+      });
+    }
+    (statusFeed?.users || []).forEach(u => {
+      if (u.statuses && u.statuses.length > 0) {
+        list.push({
+          user: u.user,
+          statuses: u.statuses,
+          isMe: false
+        });
+      }
+    });
+    return list;
+  }, [statusFeed, authUser]);
+
+  const unviewedStatusUsers = (statusFeed?.users || []).filter(u => u.hasUnviewed ?? !u.allViewed);
+  const viewedStatusUsers = (statusFeed?.users || []).filter(u => !(u.hasUnviewed ?? !u.allViewed));
+
+  // Helper to highlight query matches in snippet
+  const renderHighlightedSnippet = (snippet, query) => {
+    if (!snippet) return '';
+    if (!query) return snippet;
+    try {
+      const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const parts = snippet.split(new RegExp(`(${escaped})`, 'gi'));
+      return parts.map((part, i) =>
+        part.toLowerCase() === query.toLowerCase() ? (
+          <mark key={i} className="gl-search-highlight">
+            {part}
+          </mark>
+        ) : (
+          part
+        )
+      );
+    } catch {
+      return snippet;
+    }
+  };
+
+  // Debounced global message search (300ms) with AbortController
+  useEffect(() => {
+    const trimmed = (input || '').trim();
+    if (globalSearchDebounceTimerRef.current) {
+      clearTimeout(globalSearchDebounceTimerRef.current);
+    }
+    if (globalSearchAbortCtrlRef.current) {
+      globalSearchAbortCtrlRef.current.abort();
+    }
+
+    if (trimmed.length < 2) {
+      setGlobalSearchMessages([]);
+      setIsGlobalSearching(false);
+      setGlobalSearchError(null);
+      return;
+    }
+
+    setIsGlobalSearching(true);
+    setGlobalSearchError(null);
+
+    globalSearchDebounceTimerRef.current = setTimeout(async () => {
+      const abortCtrl = new AbortController();
+      globalSearchAbortCtrlRef.current = abortCtrl;
+      try {
+        const res = await searchGlobal(trimmed, { signal: abortCtrl.signal, limit: 30 });
+        if (res && res.success) {
+          setGlobalSearchMessages(res.messages || []);
+        } else if (res && res.cancelled) {
+          return;
+        } else {
+          setGlobalSearchMessages([]);
+          if (res?.message) setGlobalSearchError(res.message);
+        }
+      } catch (err) {
+        if (err.name === 'CanceledError' || err.name === 'AbortError' || axios?.isCancel?.(err)) {
+          return;
+        }
+        setGlobalSearchError(err.response?.data?.message || 'Search failed');
+      } finally {
+        setIsGlobalSearching(false);
+      }
+    }, 300);
+
+    return () => {
+      if (globalSearchDebounceTimerRef.current) {
+        clearTimeout(globalSearchDebounceTimerRef.current);
+      }
+    };
+  }, [input, searchGlobal]);
+
+  const handleSelectMessageResult = (item) => {
+    let targetChat = null;
+    if (item.chatType === 'crew') {
+      targetChat = crews.find(c => String(c._id) === String(item.chatId));
+      if (!targetChat) {
+        targetChat = {
+          _id: item.chatId,
+          fullName: item.chatName,
+          flag: item.chatAvatar,
+          isCrew: true,
+          isGroup: true,
+        };
+      }
+    } else {
+      targetChat = users.find(u => String(u._id) === String(item.chatId));
+      if (!targetChat) {
+        targetChat = {
+          _id: item.chatId,
+          fullName: item.chatName,
+          profilePic: item.chatAvatar,
+        };
+      }
+    }
+
+    handleSelectUser(targetChat);
+    setTargetJumpMessageId(item.messageId);
+  };
 
   const handleOpenFindPirates = () => {
     setPirateSearchQuery('');
@@ -178,6 +325,7 @@ const Sidebar = () => {
   const handleSelectUser = (item) => {
     setSelectedUser(item);
     setUnseenMessages(prev => ({ ...prev, [item._id]: 0 }));
+    if (setUnreadMentions) setUnreadMentions(prev => ({ ...prev, [item._id]: 0 }));
   };
 
   const handleOpenCreateCrew = () => {
@@ -357,7 +505,7 @@ const Sidebar = () => {
             {menuOpen && (
               <div
                 className="gl-dropdown"
-                style={{ position: 'absolute', top: 'calc(100% + 6px)', right: 0, minWidth: '150px', zIndex: 50 }}
+                style={{ position: 'absolute', top: 'calc(100% + 6px)', right: 0, minWidth: '160px', zIndex: 50 }}
                 role="menu"
               >
                 <button
@@ -368,6 +516,26 @@ const Sidebar = () => {
                   style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
                 >
                   ✦ Edit Profile
+                </button>
+                <button
+                  id="sidebar-starred-messages-btn"
+                  type="button"
+                  className="gl-dropdown-item"
+                  role="menuitem"
+                  onClick={() => { setMenuOpen(false); setShowStarredModal(true); }}
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
+                >
+                  ★ Starred Messages
+                </button>
+                <button
+                  id="sidebar-privacy-settings-btn"
+                  type="button"
+                  className="gl-dropdown-item"
+                  role="menuitem"
+                  onClick={() => { setMenuOpen(false); setShowPrivacySettings(true); }}
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
+                >
+                  🛡️ Privacy & Blocked
                 </button>
                 <div className="gl-divider" />
                 <button
@@ -408,8 +576,8 @@ const Sidebar = () => {
           </button>
         </div>
 
-        {/* Row 3: Search Bar with Steering Helm */}
-        <div className="gl-search" role="search">
+        {/* Row 3: Search Bar with Steering Helm / Clear button */}
+        <div className="gl-search" role="search" style={{ position: 'relative' }}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#D4A72C" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
             <circle cx="11" cy="11" r="8"/>
             <line x1="21" y1="21" x2="16.65" y2="16.65"/>
@@ -417,17 +585,617 @@ const Sidebar = () => {
           <input
             id="search-conversations"
             type="text"
-            placeholder="Search conversations..."
+            placeholder="Search conversations & messages..."
             value={input}
             onChange={e => setInput(e.target.value)}
-            aria-label="Search conversations"
+            onKeyDown={e => {
+              if (e.key === 'Escape') setInput('');
+            }}
+            aria-label="Search conversations and messages"
           />
-          <ShipHelmSVG size={20} />
+          {input ? (
+            <button
+              id="clear-sidebar-search-btn"
+              type="button"
+              onClick={() => setInput('')}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: '#D4A72C',
+                cursor: 'pointer',
+                padding: 0,
+                width: '44px',
+                height: '44px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '1rem',
+                flexShrink: 0,
+              }}
+              aria-label="Clear search"
+              title="Clear search (Esc)"
+            >
+              ✕
+            </button>
+          ) : (
+            <ShipHelmSVG size={20} />
+          )}
         </div>
       </div>
 
-      {/* ── Navigation Tabs: Pirates / Crews ── */}
-      <div className="gl-tabs-bar" style={{
+      {/* ── Global Search View when input is present ── */}
+      {input.trim() ? (
+        <>
+          {/* Back to Conversations Navigation Bar */}
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '8px 12px 6px',
+            borderBottom: '1px solid rgba(212,167,44,0.2)',
+            background: 'rgba(6, 17, 31, 0.4)'
+          }}>
+            <button
+              id="sidebar-search-back-btn"
+              type="button"
+              onClick={() => setInput('')}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: '#F2D477',
+                cursor: 'pointer',
+                padding: '0 8px',
+                minHeight: '44px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '0.82rem',
+                fontFamily: 'Cinzel, serif',
+                fontWeight: 700,
+              }}
+              aria-label="Back to conversations"
+            >
+              <span>←</span>
+              <span>CONVERSATIONS</span>
+            </button>
+            <span style={{ fontSize: '0.72rem', color: '#D6BD86', fontStyle: 'italic', paddingRight: '8px' }}>
+              Results for "{input.trim()}"
+            </span>
+          </div>
+
+          <div style={{ flex: 1, overflowY: 'auto', padding: '10px 10px' }}>
+            {/* Group 1: CHATS */}
+            <div className="gl-global-section-header">
+              <span>💬 CHATS ({filteredUsers.length + filteredCrews.length})</span>
+            </div>
+
+            {filteredUsers.length === 0 && filteredCrews.length === 0 ? (
+              <p style={{ color: '#A9A79F', fontSize: '0.76rem', margin: '6px 8px 14px', fontStyle: 'italic' }}>
+                No chats matching "{input.trim()}"
+              </p>
+            ) : (
+              <div>
+                {/* Matching Pirates */}
+                {filteredUsers.map((user, index) => {
+                  const isSelected = selectedUser?._id === user._id;
+                  const isOnline = onlineUsers.includes(user._id);
+                  const unseen = unseenMessages[user._id];
+                  const lastMsg = lastMessages[user._id];
+                  const timeText = lastMsg?.createdAt ? formatChatTime(lastMsg.createdAt) : null;
+                  return (
+                    <div
+                      key={user._id || index}
+                      id={`conv-${user._id}`}
+                      className={`gl-conv-card ${isSelected ? 'active' : ''}`}
+                      onClick={() => handleSelectUser(user)}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Chat with ${user.fullName}`}
+                      onKeyDown={e => e.key === 'Enter' && handleSelectUser(user)}
+                    >
+                      <div style={{ position: 'relative', flexShrink: 0 }}>
+                        <img
+                          src={user.profilePic || assets.avatar_icon}
+                          alt={user.fullName}
+                          className="gl-avatar"
+                          style={{
+                            width: '40px',
+                            height: '40px',
+                            borderRadius: '50%',
+                            border: isSelected ? '2px solid #D4A72C' : '1.5px solid rgba(212,167,44,0.45)',
+                          }}
+                        />
+                        {isOnline && (
+                          <span
+                            style={{
+                              position: 'absolute', bottom: '1px', right: '1px',
+                              width: '9px', height: '9px',
+                              background: 'var(--online)', borderRadius: '50%',
+                              border: '2px solid var(--ocean-darkest)',
+                            }}
+                          />
+                        )}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                          <p style={{
+                            margin: 0, fontSize: '0.92rem', fontWeight: 700,
+                            color: '#FFFFFF', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                            fontFamily: 'Outfit, sans-serif',
+                          }}>
+                            {user.fullName}
+                          </p>
+                          {timeText && (
+                            <span style={{ fontSize: '0.68rem', color: '#8E9EAB', fontWeight: 500, flexShrink: 0 }}>
+                              {timeText}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginTop: '3px' }}>
+                          <p style={{
+                            margin: 0, fontSize: '0.74rem',
+                            color: lastMsg ? '#D6BD86' : 'var(--text-muted)',
+                            whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                            flex: 1, minWidth: 0,
+                          }}>
+                            {lastMsg ? formatMessagePreview(lastMsg, authUser?._id, false) : (user.bio?.trim() || "No messages yet")}
+                          </p>
+                          {unseen > 0 && (
+                            <div className="unseen-badge">{unseen > 99 ? '99+' : unseen}</div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Matching Crews */}
+                {filteredCrews.map((crew) => {
+                  const isSelected = selectedUser?._id === crew._id;
+                  const lastMsg = lastMessages[crew._id];
+                  const unseen = unseenMessages[crew._id];
+                  const timeText = lastMsg?.createdAt ? formatChatTime(lastMsg.createdAt) : null;
+                  return (
+                    <div
+                      key={crew._id}
+                      id={`crew-${crew._id}`}
+                      className={`gl-conv-card gl-crew-card ${isSelected ? 'active' : ''}`}
+                      onClick={() => handleSelectUser(crew)}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Crew ${crew.fullName}`}
+                      onKeyDown={e => e.key === 'Enter' && handleSelectUser(crew)}
+                    >
+                      <div style={{
+                        width: '40px',
+                        height: '40px',
+                        borderRadius: '50%',
+                        background: 'linear-gradient(135deg, rgba(140,24,33,0.9), rgba(12,27,44,0.9))',
+                        border: isSelected ? '2px solid #F2D477' : '1.5px solid rgba(212,167,44,0.5)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '1.25rem',
+                        flexShrink: 0,
+                      }}>
+                        {crew.flag || '🏴‍☠️'}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                          <p style={{
+                            margin: 0, fontSize: '0.92rem', fontWeight: 700,
+                            color: '#FFFFFF', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                            fontFamily: 'Outfit, sans-serif',
+                          }}>
+                            {crew.fullName}
+                          </p>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                            {timeText && (
+                              <span style={{ fontSize: '0.68rem', color: '#8E9EAB', fontWeight: 500 }}>
+                                {timeText}
+                              </span>
+                            )}
+                            <span style={{
+                              fontSize: '0.62rem',
+                              background: 'rgba(212,167,44,0.2)',
+                              color: '#F2D477',
+                              border: '1px solid rgba(212,167,44,0.4)',
+                              padding: '1px 5px',
+                              borderRadius: '4px',
+                              fontWeight: 700,
+                            }}>
+                              CREW
+                            </span>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginTop: '3px' }}>
+                          <p style={{
+                            margin: 0, fontSize: '0.74rem',
+                            color: lastMsg ? '#D6BD86' : '#C9AA72',
+                            whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                            flex: 1, minWidth: 0,
+                          }}>
+                            {lastMsg ? formatMessagePreview(lastMsg, authUser?._id, true) : `${crew.members?.length || 0} Pirates`}
+                          </p>
+                          {unseen > 0 && (
+                            <div className="unseen-badge">{unseen > 99 ? '99+' : unseen}</div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Group 2: MESSAGES */}
+            <div className="gl-global-section-header" style={{ marginTop: '16px' }}>
+              <span>📜 MESSAGES ({globalSearchMessages.length})</span>
+              {isGlobalSearching && (
+                <span style={{ fontSize: '0.68rem', color: '#F2D477' }}>Searching...</span>
+              )}
+            </div>
+
+            {input.trim().length < 2 ? (
+              <p style={{ color: '#A9A79F', fontSize: '0.76rem', margin: '6px 8px 12px', fontStyle: 'italic' }}>
+                Type at least 2 characters to search messages...
+              </p>
+            ) : isGlobalSearching && globalSearchMessages.length === 0 ? (
+              <div style={{ padding: '24px 12px', textAlign: 'center', color: '#D4A72C', fontSize: '0.8rem' }}>
+                <p style={{ margin: 0 }}>Scanning Grand Line log scrolls...</p>
+              </div>
+            ) : globalSearchError ? (
+              <div style={{ padding: '12px', color: '#E06C75', fontSize: '0.78rem', textAlign: 'center' }}>
+                {globalSearchError}
+              </div>
+            ) : globalSearchMessages.length === 0 ? (
+              <p style={{ color: '#A9A79F', fontSize: '0.76rem', margin: '6px 8px 12px', fontStyle: 'italic', textAlign: 'center' }}>
+                No messages found matching "{input.trim()}"
+              </p>
+            ) : (
+              <div>
+                {globalSearchMessages.map((msg) => {
+                  const isCrew = msg.chatType === 'crew';
+                  const timeText = msg.createdAt ? formatChatTime(msg.createdAt) : '';
+                  return (
+                    <div
+                      key={msg.messageId}
+                      id={`global-msg-${msg.messageId}`}
+                      className="gl-global-msg-card"
+                      onClick={() => handleSelectMessageResult(msg)}
+                      onKeyDown={e => (e.key === 'Enter' || e.key === ' ') && handleSelectMessageResult(msg)}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Message in ${msg.chatName}: ${msg.snippet}`}
+                    >
+                      <div className="gl-global-msg-header">
+                        {isCrew ? (
+                          <div style={{
+                            width: '24px',
+                            height: '24px',
+                            borderRadius: '50%',
+                            background: 'linear-gradient(135deg, rgba(140,24,33,0.9), rgba(12,27,44,0.9))',
+                            border: '1px solid #D4A72C',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            fontSize: '0.82rem',
+                            flexShrink: 0
+                          }}>
+                            {msg.chatAvatar || '🏴‍☠️'}
+                          </div>
+                        ) : (
+                          <img
+                            src={msg.chatAvatar || assets.avatar_icon}
+                            alt={msg.chatName}
+                            style={{
+                              width: '24px',
+                              height: '24px',
+                              borderRadius: '50%',
+                              border: '1px solid #D4A72C',
+                              objectFit: 'cover',
+                              flexShrink: 0
+                            }}
+                          />
+                        )}
+                        <span className="gl-global-msg-chat-name">{msg.chatName}</span>
+                        {timeText && <span className="gl-global-msg-time">{timeText}</span>}
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: '4px', marginTop: '2px' }}>
+                        {msg.senderName && (
+                          <span className="gl-global-msg-sender">
+                            {authUser?.fullName && msg.senderName === authUser.fullName ? 'You' : msg.senderName}:
+                          </span>
+                        )}
+                        <p className="gl-global-msg-snippet" style={{ margin: 0 }}>
+                          {renderHighlightedSnippet(msg.snippet, input.trim())}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          {/* ── 24-Hour Status (Stories) Strip ── */}
+          <div
+            className="gl-status-strip-wrapper"
+            style={{
+              padding: '10px 12px 10px',
+              backgroundColor: 'rgba(5, 14, 26, 0.75)',
+              borderBottom: '1px solid rgba(212, 167, 44, 0.22)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '6px',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
+              <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#D4A72C', letterSpacing: '0.04em', fontFamily: 'Cinzel, Georgia, serif' }}>
+                LOG STORIES (24H)
+              </span>
+              {viewedStatusUsers.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowViewedUpdates(prev => !prev)}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    fontSize: '0.68rem',
+                    color: '#8E9EAB',
+                    cursor: 'pointer',
+                    padding: '2px 4px',
+                  }}
+                >
+                  {showViewedUpdates ? 'Hide viewed' : `Viewed (${viewedStatusUsers.length})`}
+                </button>
+              )}
+            </div>
+
+            <div
+              className="gl-status-strip-scroll"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '12px',
+                overflowX: 'auto',
+                paddingBottom: '4px',
+                scrollbarWidth: 'none',
+              }}
+            >
+              {/* Item: My Status */}
+              <div
+                id="my-status-item"
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: '4px',
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                  width: '56px',
+                }}
+                onClick={() => {
+                  if (statusFeed?.myStatuses?.length > 0) {
+                    const myIdx = viewerBundles.findIndex(b => b.isMe);
+                    if (myIdx >= 0) {
+                      setStatusViewerState({ isOpen: true, userIndex: myIdx, statusIndex: 0 });
+                    } else {
+                      setShowStatusComposer(true);
+                    }
+                  } else {
+                    setShowStatusComposer(true);
+                  }
+                }}
+              >
+                <div style={{ position: 'relative', width: '46px', height: '46px' }}>
+                  <img
+                    src={authUser?.profilePic || assets.avatar_icon}
+                    alt="My status"
+                    style={{
+                      width: '46px',
+                      height: '46px',
+                      borderRadius: '50%',
+                      objectFit: 'cover',
+                      border: (statusFeed?.myStatuses?.length > 0) ? '2.5px solid #D4A72C' : '1.5px dashed rgba(212,167,44,0.45)',
+                      boxShadow: (statusFeed?.myStatuses?.length > 0) ? '0 0 8px rgba(212,167,44,0.4)' : 'none',
+                    }}
+                  />
+                  <div
+                    id="add-status-plus-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowStatusComposer(true);
+                    }}
+                    title="Add status update"
+                    style={{
+                      position: 'absolute',
+                      bottom: '-1px',
+                      right: '-1px',
+                      width: '18px',
+                      height: '18px',
+                      borderRadius: '50%',
+                      backgroundColor: '#D4A72C',
+                      color: '#061426',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontSize: '0.85rem',
+                      fontWeight: 900,
+                      border: '2px solid #061426',
+                      boxShadow: '0 2px 4px rgba(0,0,0,0.5)',
+                    }}
+                  >
+                    +
+                  </div>
+                </div>
+                <span
+                  style={{
+                    fontSize: '0.68rem',
+                    color: '#FFF7E6',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    maxWidth: '56px',
+                    textAlign: 'center',
+                  }}
+                >
+                  My status
+                </span>
+              </div>
+
+              {/* Unviewed updates (Gold Ring) */}
+              {unviewedStatusUsers.map((item) => {
+                const u = item.user;
+                return (
+                  <div
+                    key={u._id}
+                    id={`status-user-${u._id}`}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: '4px',
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                      width: '56px',
+                    }}
+                    onClick={() => {
+                      const idx = viewerBundles.findIndex(b => b.user?._id === u._id);
+                      if (idx >= 0) {
+                        setStatusViewerState({ isOpen: true, userIndex: idx, statusIndex: 0 });
+                      }
+                    }}
+                  >
+                    <div style={{ position: 'relative', width: '46px', height: '46px' }}>
+                      <img
+                        src={u.profilePic || assets.avatar_icon}
+                        alt={u.fullName}
+                        style={{
+                          width: '46px',
+                          height: '46px',
+                          borderRadius: '50%',
+                          objectFit: 'cover',
+                          border: '2.5px solid #F2D477',
+                          boxShadow: '0 0 10px rgba(242, 212, 119, 0.55)',
+                        }}
+                      />
+                      {item.activeCount > 1 && (
+                        <span
+                          style={{
+                            position: 'absolute',
+                            top: '-2px',
+                            right: '-2px',
+                            backgroundColor: '#D4A72C',
+                            color: '#061426',
+                            fontSize: '0.58rem',
+                            fontWeight: 800,
+                            borderRadius: '8px',
+                            padding: '1px 4px',
+                            border: '1.5px solid #061426',
+                          }}
+                        >
+                          {item.activeCount}
+                        </span>
+                      )}
+                    </div>
+                    <span
+                      style={{
+                        fontSize: '0.68rem',
+                        color: '#FFF7E6',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        maxWidth: '56px',
+                        textAlign: 'center',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {u.fullName?.split(' ')[0] || 'Pirate'}
+                    </span>
+                  </div>
+                );
+              })}
+
+              {/* Viewed updates (Grey Ring) */}
+              {showViewedUpdates && viewedStatusUsers.map((item) => {
+                const u = item.user;
+                return (
+                  <div
+                    key={u._id}
+                    id={`status-user-${u._id}`}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: '4px',
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                      width: '56px',
+                      opacity: 0.85,
+                    }}
+                    onClick={() => {
+                      const idx = viewerBundles.findIndex(b => b.user?._id === u._id);
+                      if (idx >= 0) {
+                        setStatusViewerState({ isOpen: true, userIndex: idx, statusIndex: 0 });
+                      }
+                    }}
+                  >
+                    <div style={{ position: 'relative', width: '46px', height: '46px' }}>
+                      <img
+                        src={u.profilePic || assets.avatar_icon}
+                        alt={u.fullName}
+                        style={{
+                          width: '46px',
+                          height: '46px',
+                          borderRadius: '50%',
+                          objectFit: 'cover',
+                          border: '2px solid #5A6D80',
+                        }}
+                      />
+                      {item.activeCount > 1 && (
+                        <span
+                          style={{
+                            position: 'absolute',
+                            top: '-2px',
+                            right: '-2px',
+                            backgroundColor: '#5A6D80',
+                            color: '#FFF',
+                            fontSize: '0.58rem',
+                            fontWeight: 700,
+                            borderRadius: '8px',
+                            padding: '1px 4px',
+                            border: '1.5px solid #061426',
+                          }}
+                        >
+                          {item.activeCount}
+                        </span>
+                      )}
+                    </div>
+                    <span
+                      style={{
+                        fontSize: '0.68rem',
+                        color: '#8E9EAB',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        maxWidth: '56px',
+                        textAlign: 'center',
+                      }}
+                    >
+                      {u.fullName?.split(' ')[0] || 'Pirate'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* ── Navigation Tabs: Pirates / Crews ── */}
+          <div className="gl-tabs-bar" style={{
         display: 'flex',
         padding: '8px 12px 6px',
         gap: '8px',
@@ -445,8 +1213,12 @@ const Sidebar = () => {
           type="button"
           className={`gl-filter-tab ${activeTab === 'crews' ? 'active' : ''}`}
           onClick={() => setActiveTab('crews')}
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}
         >
-          🏴‍☠️ CREWS ({filteredCrews.length})
+          <span>🏴‍☠️ CREWS ({filteredCrews.length})</span>
+          {Object.values(unreadMentions || {}).some(cnt => cnt > 0) && (
+            <span className="gl-mention-badge-small" title="Unread mentions in crews">@</span>
+          )}
         </button>
       </div>
 
@@ -482,8 +1254,9 @@ const Sidebar = () => {
                 const timeText = lastMsg?.createdAt ? formatChatTime(lastMsg.createdAt) : null;
                 const crewTyping = typingUsers[crew._id];
                 const isCrewTyping = Boolean(crewTyping && crewTyping.length > 0);
+                const isCrewRecording = Boolean(crewTyping && crewTyping.some(u => u.action === 'recording'));
                 const previewText = isCrewTyping
-                  ? "typing..."
+                  ? (isCrewRecording ? "recording a voice message..." : "typing...")
                   : (lastMsg
                       ? formatMessagePreview(lastMsg, authUser?._id, true)
                       : `👑 Captain: ${isCaptainOfCrew ? 'You' : (crew.captain?.fullName || 'Captain')} • ${crew.members?.length || 0} Pirates`);
@@ -561,11 +1334,21 @@ const Sidebar = () => {
                         }}>
                           {previewText}
                         </p>
-                        {unseen > 0 && (
-                          <div className="unseen-badge" style={{ marginLeft: '4px' }}>
-                            {unseen > 99 ? '99+' : unseen}
-                          </div>
-                        )}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                          {(unreadMentions?.[crew._id] > 0) && (
+                            <div
+                              className="gl-mention-badge"
+                              title={`${unreadMentions[crew._id]} unread mention${unreadMentions[crew._id] > 1 ? 's' : ''}`}
+                            >
+                              @
+                            </div>
+                          )}
+                          {unseen > 0 && (
+                            <div className="unseen-badge">
+                              {unseen > 99 ? '99+' : unseen}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -609,11 +1392,12 @@ const Sidebar = () => {
                 const timeText = lastMsg?.createdAt ? formatChatTime(lastMsg.createdAt) : null;
                 const userTyping = typingUsers[user._id];
                 const isUserTyping = Boolean(userTyping && userTyping.length > 0);
+                const isUserRecording = Boolean(userTyping && userTyping.some(u => u.action === 'recording'));
                 const previewText = isUserTyping
-                  ? "typing..."
+                  ? (isUserRecording ? "recording a voice message..." : "typing...")
                   : (lastMsg
                       ? formatMessagePreview(lastMsg, authUser?._id, false)
-                      : formatPresence(isOnline, user.lastSeen));
+                      : (user.bio?.trim() || "No messages yet"));
 
                 return (
                   <div
@@ -621,6 +1405,10 @@ const Sidebar = () => {
                     id={`conv-${user._id}`}
                     className={`gl-conv-card ${isSelected ? 'active' : ''}`}
                     onClick={() => handleSelectUser(user)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setChatContextMenu({ user, x: e.clientX, y: e.clientY });
+                    }}
                     role="button"
                     tabIndex={0}
                     aria-label={`Chat with ${user.fullName}`}
@@ -679,7 +1467,7 @@ const Sidebar = () => {
                             ? 'var(--online)'
                             : (lastMsg
                                 ? '#D6BD86'
-                                : (isSelected ? '#D6BD86' : (isOnline ? 'var(--online)' : 'var(--text-muted)'))),
+                                : (isSelected ? '#D6BD86' : 'var(--text-muted)')),
                           fontStyle: (isUserTyping || !lastMsg) ? 'italic' : 'normal',
                           fontWeight: isUserTyping ? 600 : 400,
                           whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
@@ -688,7 +1476,7 @@ const Sidebar = () => {
                           {previewText}
                         </p>
                         {unseen > 0 && (
-                          <div className="unseen-badge" style={{ marginLeft: '4px' }}>
+                          <div className="unseen-badge">
                             {unseen > 99 ? '99+' : unseen}
                           </div>
                         )}
@@ -701,6 +1489,8 @@ const Sidebar = () => {
           </div>
         )}
       </div>
+        </>
+      )}
 
       {/* Bottom gold frame highlight line */}
       <div style={{ height: '2px', background: 'linear-gradient(90deg, transparent, rgba(212,167,44,0.3), transparent)' }} />
@@ -1056,6 +1846,7 @@ const Sidebar = () => {
 
                   return results.map((user) => {
                     const isOnline = onlineUsers.includes(user._id);
+                    const isBlocked = Boolean(blockedUsers?.some(b => (b._id === user._id || b.blockedId === user._id || b === user._id)));
 
                     return (
                       <div key={user._id} className="gl-directory-card">
@@ -1131,39 +1922,83 @@ const Sidebar = () => {
 
                         {/* Right: Action Buttons */}
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
-                          {user.isMutual && (
+                          {isBlocked ? (
                             <button
                               type="button"
-                              className="gl-btn-chat"
-                              onClick={() => {
-                                handleSelectUser(user);
-                                setActiveTab('direct');
-                                setShowFindPiratesModal(false);
+                              id={`unblock-pirate-dir-${user._id}`}
+                              className="gl-btn-unblock"
+                              style={{
+                                background: 'rgba(231, 76, 60, 0.2)',
+                                border: '1px solid #E74C3C',
+                                color: '#FF6B6B',
+                                padding: '5px 12px',
+                                borderRadius: '6px',
+                                fontSize: '0.74rem',
+                                cursor: 'pointer',
+                                fontWeight: 700,
                               }}
-                              title="Start chatting with this mutual pirate"
+                              onClick={() => unblockUser(user._id)}
+                              title="Unblock pirate"
                             >
-                              💬 Chat
-                            </button>
-                          )}
-
-                          {user.isFollowing ? (
-                            <button
-                              type="button"
-                              className="gl-btn-unfollow"
-                              onClick={() => toggleFollowUser(user._id)}
-                              title="Unfollow this pirate"
-                            >
-                              Unfollow
+                              🔓 Unblock
                             </button>
                           ) : (
-                            <button
-                              type="button"
-                              className="gl-btn-follow"
-                              onClick={() => toggleFollowUser(user._id)}
-                              title={user.isFollower ? "Follow back to unlock mutual chat!" : "Follow pirate"}
-                            >
-                              {user.isFollower ? '+ Follow Back' : '+ Follow'}
-                            </button>
+                            <>
+                              {user.isMutual && (
+                                <button
+                                  type="button"
+                                  className="gl-btn-chat"
+                                  onClick={() => {
+                                    handleSelectUser(user);
+                                    setActiveTab('direct');
+                                    setShowFindPiratesModal(false);
+                                  }}
+                                  title="Start chatting with this mutual pirate"
+                                >
+                                  💬 Chat
+                                </button>
+                              )}
+
+                              {user.isFollowing ? (
+                                <button
+                                  type="button"
+                                  className="gl-btn-unfollow"
+                                  onClick={() => toggleFollowUser(user._id)}
+                                  title="Unfollow this pirate"
+                                >
+                                  Unfollow
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="gl-btn-follow"
+                                  onClick={() => toggleFollowUser(user._id)}
+                                  title={user.isFollower ? "Follow back to unlock mutual chat!" : "Follow pirate"}
+                                >
+                                  {user.isFollower ? '+ Follow Back' : '+ Follow'}
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                id={`block-pirate-dir-${user._id}`}
+                                className="gl-btn-block-action"
+                                style={{
+                                  background: 'rgba(231, 76, 60, 0.1)',
+                                  border: '1px solid rgba(231, 76, 60, 0.4)',
+                                  color: '#E74C3C',
+                                  padding: '5px 10px',
+                                  borderRadius: '6px',
+                                  fontSize: '0.72rem',
+                                  cursor: 'pointer',
+                                  fontWeight: 600,
+                                }}
+                                onClick={() => setConfirmBlockUser(user)}
+                                title="Block this pirate"
+                              >
+                                🚫 Block
+                              </button>
+                            </>
                           )}
                         </div>
                       </div>
@@ -1187,6 +2022,120 @@ const Sidebar = () => {
         </div>,
         document.body
       )}
+
+      {/* ── Context Menu on Chat Card (Right-click or menu) ── */}
+      {chatContextMenu && createPortal(
+        <div
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            zIndex: 9999,
+          }}
+          onClick={() => setChatContextMenu(null)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setChatContextMenu(null);
+          }}
+        >
+          <div
+            className="gl-dropdown"
+            style={{
+              position: 'fixed',
+              top: `${Math.min(chatContextMenu.y, window.innerHeight - 120)}px`,
+              left: `${Math.min(chatContextMenu.x, window.innerWidth - 180)}px`,
+              minWidth: '160px',
+              zIndex: 10000,
+              boxShadow: '0 8px 24px rgba(0,0,0,0.8), 0 0 10px rgba(212,167,44,0.3)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ padding: '6px 12px 4px', fontSize: '0.7rem', color: '#D6BD86', borderBottom: '1px solid rgba(212,167,44,0.2)', fontWeight: 700 }}>
+              {chatContextMenu.user?.fullName}
+            </div>
+            {blockedUsers?.some(b => (b._id === chatContextMenu.user?._id || b.blockedId === chatContextMenu.user?._id)) ? (
+              <button
+                type="button"
+                className="gl-dropdown-item"
+                onClick={() => {
+                  unblockUser(chatContextMenu.user._id);
+                  setChatContextMenu(null);
+                }}
+                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', color: '#68D391' }}
+              >
+                🔓 Unblock Pirate
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="gl-dropdown-item danger"
+                onClick={() => {
+                  const target = chatContextMenu.user;
+                  setChatContextMenu(null);
+                  setConfirmBlockUser(target);
+                }}
+                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', color: '#E74C3C' }}
+              >
+                🚫 Block Pirate
+              </button>
+            )}
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── Privacy & Blocked Pirates Modal ── */}
+      <Suspense fallback={null}>
+        <PrivacySettingsModal
+          isOpen={showPrivacySettings}
+          onClose={() => setShowPrivacySettings(false)}
+        />
+      </Suspense>
+
+      {/* ── Starred Messages Modal ── */}
+      <Suspense fallback={null}>
+        <StarredMessagesModal
+          isOpen={showStarredModal}
+          onClose={() => setShowStarredModal(false)}
+        />
+      </Suspense>
+
+      {/* ── Block Pirate Confirmation Dialog ── */}
+      <Suspense fallback={null}>
+        <BlockConfirmModal
+          isOpen={Boolean(confirmBlockUser)}
+          onClose={() => setConfirmBlockUser(null)}
+          targetUser={confirmBlockUser}
+          onConfirm={async (user) => {
+            await blockUser(user._id);
+          }}
+        />
+      </Suspense>
+
+      {/* ── 24-Hour Status Composer Modal ── */}
+      <ErrorBoundary compact={true}>
+        <Suspense fallback={null}>
+          <StatusComposerModal
+            isOpen={showStatusComposer}
+            onClose={() => setShowStatusComposer(false)}
+          />
+        </Suspense>
+      </ErrorBoundary>
+
+      {/* ── 24-Hour Status Viewer Modal ── */}
+      <ErrorBoundary compact={true}>
+        <Suspense fallback={null}>
+          <StatusViewerModal
+            isOpen={statusViewerState.isOpen}
+            onClose={() => setStatusViewerState(prev => ({ ...prev, isOpen: false }))}
+            initialUserIndex={statusViewerState.userIndex}
+            initialStatusIndex={statusViewerState.statusIndex}
+            usersWithStatuses={viewerBundles}
+          />
+        </Suspense>
+      </ErrorBoundary>
     </div>
   );
 };
