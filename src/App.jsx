@@ -11,7 +11,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 const CallModal = lazy(() => import('./components/CallModal'));
 
 const App = () => {
-  const { authUser, socket } = useContext(AuthContext);
+  const { authUser, socket } = useContext(AuthContext) || {};
 
   return (
     <div style={{ minHeight: '100vh', position: 'relative' }}>

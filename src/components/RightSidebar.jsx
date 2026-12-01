@@ -1,7 +1,7 @@
 import React, { useContext, useEffect, useRef, useState, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import assets from '../assets/assets';
-import { formatPresence, formatFileSize, getDocumentIcon } from '../lib/utils';
+import { formatPresence, formatFileSize, getDocumentIcon, readAndCompressWallpaperFile } from '../lib/utils';
 import { ChatContext, PRESET_THEMES } from '../../context/ChatContext';
 import { AuthContext } from '../../context/AuthContext';
 import { CallContext } from '../../context/CallContext';
@@ -40,7 +40,7 @@ const BrassRivet = ({ style }) => (
 
 const RightSidebar = ({ onClose }) => {
   const {
-    selectedUser, messages, chatThemes, setChatTheme, chatThemeFit, setChatThemeFit,
+    selectedUser, messages, chatThemes, setChatTheme, customThemes, addCustomTheme, removeCustomTheme, chatThemeFit, setChatThemeFit,
     defaultChatTheme, setDefaultChatTheme, users,
     updateCrewInfo, addCrewMembers, removeCrewMember, updateMemberRole,
     transferCaptaincy, exitCrew, deleteCrew,
@@ -99,6 +99,7 @@ const RightSidebar = ({ onClose }) => {
   const [isDeletingCrew, setIsDeletingCrew] = useState(false);
 
   const emblemFileInputRef = useRef(null);
+  const customThemeFileInputRef = useRef(null);
 
   // Close member action menu when clicking outside
   useEffect(() => {
@@ -168,9 +169,10 @@ const RightSidebar = ({ onClose }) => {
 
   const customThemeUrl = selectedUser && chatThemes[selectedUser._id];
   const effectiveThemeUrl = customThemeUrl || (defaultChatTheme && defaultChatTheme !== '/chat_theme/chopper.jpg' ? defaultChatTheme : '/parchment_texture.jpg');
-  const activeTheme = PRESET_THEMES.find(t => t.url === effectiveThemeUrl) || PRESET_THEMES[0];
+  const allThemes = [...(customThemes || []), ...PRESET_THEMES];
+  const activeTheme = allThemes.find(t => t.url === effectiveThemeUrl) || (customThemeUrl ? { id: 'custom_active', name: 'Custom Wallpaper', preview: customThemeUrl, url: customThemeUrl } : PRESET_THEMES[0]);
 
-  const filteredThemes = PRESET_THEMES.filter(t => {
+  const filteredThemes = allThemes.filter(t => {
     if (!themeSearch.trim()) return true;
     return t.name.toLowerCase().includes(themeSearch.toLowerCase().trim());
   });
@@ -2170,27 +2172,71 @@ const RightSidebar = ({ onClose }) => {
 
             {/* Modal Body */}
             <div className="gl-modal-body" style={{ gap: '14px', maxHeight: '72vh' }}>
-              <div className="gl-search" style={{ margin: 0, background: 'rgba(6, 17, 31, 0.95)' }}>
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#D4A72C" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-                  <circle cx="11" cy="11" r="8"/>
-                  <line x1="21" y1="21" x2="16.65" y2="16.65"/>
-                </svg>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <div className="gl-search" style={{ margin: 0, background: 'rgba(6, 17, 31, 0.95)', flex: '1 1 220px', minWidth: 0 }}>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#D4A72C" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+                    <circle cx="11" cy="11" r="8"/>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                  </svg>
+                  <input
+                    type="text"
+                    placeholder="Filter wallpapers by name..."
+                    value={themeSearch}
+                    onChange={e => setThemeSearch(e.target.value)}
+                    style={{ width: '100%' }}
+                  />
+                  {themeSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setThemeSearch('')}
+                      style={{ background: 'none', border: 'none', color: '#A9A79F', cursor: 'pointer', padding: '0 4px', fontSize: '0.9rem' }}
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+
                 <input
-                  type="text"
-                  placeholder="Filter wallpapers by name..."
-                  value={themeSearch}
-                  onChange={e => setThemeSearch(e.target.value)}
-                  style={{ width: '100%' }}
+                  ref={customThemeFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file || !selectedUser?._id) return;
+                    try {
+                      const dataUrl = await readAndCompressWallpaperFile(file);
+                      const created = addCustomTheme(dataUrl, file.name);
+                      setChatTheme(selectedUser._id, created.url);
+                      toast.success(`Custom wallpaper "${created.name}" applied!`, { icon: '🖼️' });
+                    } catch (err) {
+                      toast.error(err.message || 'Could not load image');
+                    }
+                  }}
                 />
-                {themeSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setThemeSearch('')}
-                    style={{ background: 'none', border: 'none', color: '#A9A79F', cursor: 'pointer', padding: '0 4px', fontSize: '0.9rem' }}
-                  >
-                    ✕
-                  </button>
-                )}
+                <button
+                  id="rs-upload-custom-theme-btn"
+                  type="button"
+                  onClick={() => customThemeFileInputRef.current?.click()}
+                  style={{
+                    padding: '9px 14px',
+                    borderRadius: '8px',
+                    border: '1.5px solid #D4A72C',
+                    background: 'linear-gradient(135deg, rgba(212,167,44,0.22), rgba(14,38,66,0.9))',
+                    color: '#F2D477',
+                    fontSize: '0.78rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                >
+                  <span>🖼️</span>
+                  <span>Choose from Computer</span>
+                </button>
               </div>
 
               <div style={{
@@ -2233,8 +2279,36 @@ const RightSidebar = ({ onClose }) => {
                     >
                       <div style={{ position: 'absolute', inset: 0, background: 'linear-gradient(180deg, rgba(6,17,31,0.15) 0%, rgba(6,17,31,0.92) 100%)' }} />
 
-                      {/* Top Active Badge */}
-                      <div style={{ position: 'relative', zIndex: 1, display: 'flex', justifyContent: 'flex-end' }}>
+                      {/* Top Active & Delete Badges */}
+                      <div style={{ position: 'relative', zIndex: 1, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
+                        {theme.isCustom ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeCustomTheme(theme.id);
+                              toast.success('Removed custom wallpaper');
+                            }}
+                            title="Remove custom wallpaper"
+                            aria-label={`Remove ${theme.name}`}
+                            style={{
+                              width: '22px',
+                              height: '22px',
+                              borderRadius: '50%',
+                              border: '1px solid rgba(255,255,255,0.35)',
+                              background: 'rgba(6,17,31,0.85)',
+                              color: '#FF8A8A',
+                              fontSize: '0.72rem',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                          >
+                            ✕
+                          </button>
+                        ) : <span />}
                         {isActive && (
                           <span style={{
                             fontSize: '0.62rem', background: '#D4A72C', color: '#06111F',

@@ -83,21 +83,22 @@ const ShipHelmSVG = ({ size = 22 }) => (
 
 /* ── Brand Logo Header ── */
 const BrandLogo = () => (
-  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+  <div className="gl-brand-row" style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0, flexShrink: 1 }}>
     <img
       src="/icon.png"
       alt="QuickChat Logo"
+      className="gl-brand-icon"
       style={{
-        width: '42px',
-        height: '42px',
-        borderRadius: '10px',
+        width: '34px',
+        height: '34px',
+        borderRadius: '9px',
         objectFit: 'cover',
         boxShadow: '0 2px 8px rgba(0, 0, 0, 0.45), 0 0 10px rgba(212, 167, 44, 0.25)',
         border: '1px solid rgba(212, 167, 44, 0.35)',
         flexShrink: 0,
       }}
     />
-    <div style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.15 }}>
+    <div className="gl-brand" style={{ minWidth: 0 }}>
       <p className="gl-brand-title">QuickChat</p>
       <p className="gl-brand-sub">GRAND LINE</p>
     </div>
@@ -514,13 +515,13 @@ const Sidebar = () => {
   return (
     <div className="gl-sidebar">
       {/* ── Top Header Bar ── */}
-      <div style={{ padding: '16px 16px 14px', borderBottom: '1.5px solid rgba(212,167,44,0.3)' }}>
+      <div className="gl-sidebar-top" style={{ padding: '12px 12px 12px', borderBottom: '1.5px solid rgba(212,167,44,0.3)' }}>
         {/* Row 1: Brand Logo & User Profile Badge */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', marginBottom: '12px', minWidth: 0 }}>
           <BrandLogo />
 
           {/* User profile & 3-dot dropdown trigger */}
-          <div style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: '6px' }} ref={menuRef}>
+          <div style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: '5px', flexShrink: 0 }} ref={menuRef}>
             <button
               id="profile-menu-btn"
               type="button"
@@ -536,36 +537,34 @@ const Sidebar = () => {
               aria-expanded={menuOpen}
               aria-label="User Profile Menu"
             >
-              {/* Glass Bottle Body */}
-              <div className="gl-bottle-glass" style={{ padding: '3px 10px 3px 6px' }}>
-                <div className="gl-bottle-glare" />
-                <div className="gl-bottle-inner-content" style={{ gap: '8px' }}>
+              <div className="gl-bottle-glass">
+                <div className="gl-bottle-inner-content">
                   {/* Circular Avatar */}
-                  <div className="gl-bottle-avatar-slot">
+                  <div className="gl-bottle-avatar-slot" style={{ flexShrink: 0 }}>
                     {authUser?.profilePic ? (
                       <img
                         src={authUser.profilePic}
                         alt={authUser.fullName}
                         style={{
-                          width: '32px',
-                          height: '32px',
+                          width: '26px',
+                          height: '26px',
                           borderRadius: '50%',
-                          border: '2px solid #D4A72C',
+                          border: '1.5px solid #D4A72C',
                           objectFit: 'cover',
                           display: 'block',
                         }}
                       />
                     ) : (
                       <div style={{
-                        width: '32px',
-                        height: '32px',
+                        width: '26px',
+                        height: '26px',
                         borderRadius: '50%',
                         background: 'linear-gradient(135deg, #8C1821, #C72B32)',
-                        border: '2px solid #D4A72C',
+                        border: '1.5px solid #D4A72C',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        fontSize: '0.85rem',
+                        fontSize: '0.74rem',
                         fontWeight: 700,
                         color: '#FFF7E6',
                         fontFamily: 'Cinzel, serif',
@@ -576,34 +575,24 @@ const Sidebar = () => {
                   </div>
 
                   {/* Username */}
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: 1.15 }}>
+                  <div className="gl-bottle-user-meta" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', lineHeight: 1.1 }}>
                     <span style={{
-                      fontSize: '0.82rem',
+                      fontSize: '0.74rem',
                       fontWeight: 700,
                       color: '#FFF7E6',
                       fontFamily: 'Cinzel, serif',
-                      letterSpacing: '0.04em',
-                      maxWidth: '70px',
+                      letterSpacing: '0.03em',
+                      maxWidth: '52px',
                       overflow: 'hidden',
                       textOverflow: 'ellipsis',
                       whiteSpace: 'nowrap',
                     }}>
                       {displayUserName}
                     </span>
-                    <span style={{ fontSize: '0.62rem', color: '#D6BD86', fontStyle: 'italic' }}>
+                    <span style={{ fontSize: '0.56rem', color: '#D6BD86', fontStyle: 'italic' }}>
                       Captain
                     </span>
                   </div>
-                </div>
-              </div>
-
-              {/* Bottle Neck & Cork */}
-              <div className="gl-bottle-neck-wrapper" aria-hidden="true">
-                <div className="gl-bottle-neck" style={{ height: '20px', width: '8px' }}>
-                  <div className="gl-bottle-collar" style={{ height: '24px' }} />
-                </div>
-                <div className="gl-bottle-cork" style={{ height: '16px', width: '11px' }}>
-                  <span className="gl-cork-notch" />
                 </div>
               </div>
             </button>
@@ -617,17 +606,17 @@ const Sidebar = () => {
               aria-expanded={menuOpen}
               aria-label="More options"
               style={{
-                width: '30px',
-                height: '30px',
+                width: '28px',
+                height: '28px',
                 borderRadius: '50%',
-                border: menuOpen ? '1.5px solid #D4A72C' : '1px solid rgba(212,167,44,0.35)',
-                background: menuOpen ? 'rgba(212,167,44,0.2)' : 'rgba(10,30,53,0.7)',
+                border: menuOpen ? '1.5px solid #D4A72C' : '1px solid rgba(212,167,44,0.38)',
+                background: menuOpen ? 'rgba(212,167,44,0.2)' : 'rgba(10,30,53,0.75)',
                 color: '#F2D477',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 cursor: 'pointer',
-                fontSize: '1.1rem',
+                fontSize: '1rem',
                 lineHeight: 1,
                 flexShrink: 0,
               }}
@@ -741,39 +730,39 @@ const Sidebar = () => {
         </div>
 
         {/* Row 2: Action Buttons (CREATE CREW & FIND PIRATES) */}
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '12px' }}>
+        <div className="gl-sidebar-cta-row" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '10px' }}>
           <button
             id="create-crew-btn"
             className="gl-create-crew"
             onClick={handleOpenCreateCrew}
-            style={{ width: '100%', padding: '9px 6px', fontSize: '0.74rem' }}
+            style={{ width: '100%', padding: '8px 6px', fontSize: '0.67rem', letterSpacing: '0.04em', gap: '4px', whiteSpace: 'nowrap' }}
             aria-label="Create a new crew"
           >
-            <span style={{ fontSize: '0.9rem', fontWeight: 'bold' }}>+</span>
+            <span style={{ fontSize: '0.85rem', fontWeight: 'bold', lineHeight: 1 }}>+</span>
             <span>CREATE CREW</span>
           </button>
           <button
             id="find-pirates-btn"
             className="gl-find-pirates-btn"
             onClick={handleOpenFindPirates}
-            style={{ width: '100%', padding: '9px 6px', fontSize: '0.74rem' }}
+            style={{ width: '100%', padding: '8px 6px', fontSize: '0.67rem', letterSpacing: '0.04em', gap: '4px', whiteSpace: 'nowrap' }}
             aria-label="Find and follow pirates"
           >
-            <span style={{ fontSize: '0.85rem' }}>🔍</span>
+            <span style={{ fontSize: '0.8rem', lineHeight: 1 }}>🔍</span>
             <span>FIND PIRATES</span>
           </button>
         </div>
 
         {/* Row 3: Search Bar with Steering Helm / Clear button */}
         <div className="gl-search" role="search" style={{ position: 'relative' }}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#D4A72C" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#D4A72C" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
             <circle cx="11" cy="11" r="8"/>
             <line x1="21" y1="21" x2="16.65" y2="16.65"/>
           </svg>
           <input
             id="search-conversations"
             type="text"
-            placeholder="Search conversations & messages..."
+            placeholder="Search chats & messages..."
             value={input}
             onChange={e => setInput(e.target.value)}
             onKeyDown={e => {

@@ -1,7 +1,7 @@
 import React, { useContext, useEffect, useRef, useState, useMemo, useCallback, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import assets from '../assets/assets';
-import { formatMessageTime, formatPresence, formatCrewTyping, formatDateSeparator, isDifferentCalendarDay, formatFileSize, getDocumentIcon, getEmojiOnlyMeta, getEmojiAnimationClass, getPaperBubbleMeta } from '../lib/utils';
+import { formatMessageTime, formatPresence, formatCrewTyping, formatDateSeparator, isDifferentCalendarDay, formatFileSize, getDocumentIcon, getEmojiOnlyMeta, getEmojiAnimationClass, getPaperBubbleMeta, readAndCompressWallpaperFile } from '../lib/utils';
 import { ChatContext, PRESET_THEMES } from '../../context/ChatContext';
 import { AuthContext } from '../../context/AuthContext';
 import { CallContext } from '../../context/CallContext';
@@ -187,8 +187,8 @@ const HelmControlButton = ({ id, label, onClick, children }) => (
 const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => {
   const {
     messages, setMessages, selectedUser, setSelectedUser, sendMessage, getMessages,
-    chatThemes, setChatTheme, chatThemeFit, defaultChatTheme, typingUsers, sendTyping, stopTyping,
-    users, crews, setLastMessages, getUsers, getCrews, hasMoreMessages, setHasMoreMessages,
+    chatThemes, setChatTheme, customThemes, addCustomTheme, removeCustomTheme, chatThemeFit, defaultChatTheme, typingUsers, sendTyping, stopTyping,
+    users, allUsers, getAllUsers, crews, setLastMessages, getUsers, getCrews, hasMoreMessages, setHasMoreMessages,
     isLoadingOlder, loadMessagesAround, unreadMentions, firstUnreadMention,
     blockedUsers, blockUser, unblockUser,
     searchInChat, targetJumpMessageId, setTargetJumpMessageId,
@@ -196,12 +196,13 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
     pinnedMessages, getPinnedMessages, pinMessage, unpinMessage,
     chatSettingsMap, updateChatAction, updateMuteChat,
     disappearingSettings, getDisappearingSetting,
-    retrySendMessage, deleteFailedMessage
+    retrySendMessage, deleteFailedMessage, votePoll
   } = useContext(ChatContext);
   const { authUser, onlineUsers, axios } = useContext(AuthContext);
   const { initiateCall } = useContext(CallContext);
   const messagesContainerRef = useRef(null);
   const inputRef = useRef(null);
+  const themeFileInputRef = useRef(null);
   const [input, setInput] = useState('');
   const [replyingTo, setReplyingTo] = useState(null);
 
@@ -251,6 +252,9 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
     if (pMsg.messageType === 'video') return pMsg.text ? `📹 ${pMsg.text}` : '📹 Video';
     if (pMsg.messageType === 'audio') return '🎤 Voice message';
     if (pMsg.messageType === 'document') return `📄 ${pMsg.fileName || 'Document'}`;
+    if (pMsg.messageType === 'contact') return `👤 ${pMsg.contactData?.fullName || 'Contact'}`;
+    if (pMsg.messageType === 'poll') return `📊 ${pMsg.pollData?.question || 'Poll'}`;
+    if (pMsg.messageType === 'sticker') return pMsg.stickerEmoji || '✨ Sticker';
     return pMsg.text || 'Message';
   };
 
@@ -397,7 +401,182 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
   }, [viewerState, messages]);
   const photoVideoInputRef = useRef(null);
   const documentInputRef = useRef(null);
+  const audioInputRef = useRef(null);
+  const cameraInputRef = useRef(null);
+  const stickerInputRef = useRef(null);
   const attachMenuRef = useRef(null);
+
+  // Extended attachment modals: Camera, Contact, Poll, Sticker
+  const [showCameraModal, setShowCameraModal] = useState(false);
+  const [cameraError, setCameraError] = useState('');
+  const [isCameraReady, setIsCameraReady] = useState(false);
+  const cameraVideoRef = useRef(null);
+  const cameraStreamRef = useRef(null);
+
+  const [showContactModal, setShowContactModal] = useState(false);
+  const [contactSearch, setContactSearch] = useState('');
+
+  const [showPollModal, setShowPollModal] = useState(false);
+  const [pollQuestion, setPollQuestion] = useState('');
+  const [pollOptions, setPollOptions] = useState(['', '']);
+  const [pollAllowMultiple, setPollAllowMultiple] = useState(false);
+  const [isSendingPoll, setIsSendingPoll] = useState(false);
+
+  const [showStickerModal, setShowStickerModal] = useState(false);
+  const [isUploadingSticker, setIsUploadingSticker] = useState(false);
+
+  const stopCameraStream = useCallback(() => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((t) => {
+        try { t.stop(); } catch {}
+      });
+      cameraStreamRef.current = null;
+    }
+    setIsCameraReady(false);
+  }, []);
+
+  useEffect(() => {
+    if (!showCameraModal) {
+      stopCameraStream();
+      return;
+    }
+    let cancelled = false;
+    setCameraError('');
+    setIsCameraReady(false);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Camera access unavailable in this browser. Use device picker below.');
+      return;
+    }
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false })
+      .then((stream) => {
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        cameraStreamRef.current = stream;
+        if (cameraVideoRef.current) {
+          cameraVideoRef.current.srcObject = stream;
+        }
+        setIsCameraReady(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCameraError('Could not open live camera. You can still capture or pick a photo below.');
+        }
+      });
+    return () => {
+      cancelled = true;
+      stopCameraStream();
+    };
+  }, [showCameraModal, stopCameraStream]);
+
+  const handleCaptureCameraPhoto = () => {
+    const video = cameraVideoRef.current;
+    if (!video || !video.videoWidth) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        toast.error('Failed to capture photo');
+        return;
+      }
+      const file = new File([blob], `camera_${Date.now()}.jpg`, { type: 'image/jpeg' });
+      setShowCameraModal(false);
+      setPreviewFiles([file]);
+      setIsPreviewModalOpen(true);
+    }, 'image/jpeg', 0.9);
+  };
+
+  const handleSendContactCard = async (contact) => {
+    if (!contact) return;
+    setShowContactModal(false);
+    const currentReply = replyingTo;
+    setReplyingTo(null);
+    await sendMessage({
+      messageType: 'contact',
+      text: `👤 Contact: ${contact.fullName}`,
+      contactData: {
+        userId: contact._id,
+        fullName: contact.fullName,
+        profilePic: contact.profilePic || null,
+        bio: contact.bio || ''
+      },
+      replyTo: currentReply?._id,
+    });
+  };
+
+  const handleSendPoll = async (e) => {
+    e.preventDefault();
+    const q = pollQuestion.trim();
+    const cleanOpts = pollOptions.map(o => o.trim()).filter(Boolean);
+    if (!q) {
+      toast.error('Please enter a poll question');
+      return;
+    }
+    if (cleanOpts.length < 2) {
+      toast.error('Please add at least 2 options');
+      return;
+    }
+    setIsSendingPoll(true);
+    try {
+      const currentReply = replyingTo;
+      setReplyingTo(null);
+      await sendMessage({
+        messageType: 'poll',
+        text: `📊 Poll: ${q}`,
+        pollData: {
+          question: q,
+          allowMultiple: pollAllowMultiple,
+          options: cleanOpts
+        },
+        replyTo: currentReply?._id,
+      });
+      setShowPollModal(false);
+      setPollQuestion('');
+      setPollOptions(['', '']);
+      setPollAllowMultiple(false);
+    } finally {
+      setIsSendingPoll(false);
+    }
+  };
+
+  const handleSendSticker = async ({ emoji = null, stickerUrl = null }) => {
+    setShowStickerModal(false);
+    const currentReply = replyingTo;
+    setReplyingTo(null);
+    await sendMessage({
+      messageType: 'sticker',
+      text: emoji || '✨ Sticker',
+      stickerEmoji: emoji,
+      stickerUrl,
+      replyTo: currentReply?._id,
+    });
+  };
+
+  const handleCustomStickerUpload = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      toast.error('Sticker must be an image file');
+      return;
+    }
+    setIsUploadingSticker(true);
+    try {
+      const uploaded = await uploadFileDirectlyToCloudinary({
+        file,
+        backendAxios: axios,
+      });
+      await handleSendSticker({ stickerUrl: uploaded.mediaUrl });
+    } catch (err) {
+      toast.error(err.message || 'Failed to upload sticker');
+    } finally {
+      setIsUploadingSticker(false);
+    }
+  };
 
   // Voice Recording States & Refs
   const [isRecording, setIsRecording] = useState(false);
@@ -1071,6 +1250,9 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
     if (quoted.messageType === 'image' || quoted.image) return '📷 Photo';
     if (quoted.messageType === 'video') return '🎥 Video';
     if (quoted.messageType === 'document') return `📄 ${quoted.fileName || 'Document'}`;
+    if (quoted.messageType === 'contact') return `👤 ${quoted.contactData?.fullName || 'Contact'}`;
+    if (quoted.messageType === 'poll') return `📊 ${quoted.pollData?.question || 'Poll'}`;
+    if (quoted.messageType === 'sticker') return quoted.stickerEmoji || '✨ Sticker';
     return 'Original message unavailable';
   };
 
@@ -3297,6 +3479,169 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                       </div>
                     </div>
                     </div>
+                  ) : msg.messageType === 'contact' && msg.contactData ? (
+                    <div className={shadowWrapClasses} style={shadowWrapStyle}>
+                      <div
+                        className={`msg-bubble msg-bubble-contact ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${paperClasses}`}
+                        style={{ ...paperStyleVars, padding: '12px 18px 10px 18px', flexDirection: 'column', gap: '8px', minWidth: 'min(220px, 64vw)' }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                          <img
+                            src={msg.contactData.profilePic || assets.avatar_icon}
+                            alt={msg.contactData.fullName}
+                            style={{ width: '40px', height: '40px', borderRadius: '50%', objectFit: 'cover', border: '1.5px solid #6b4a1f', flexShrink: 0 }}
+                          />
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontWeight: 700, fontSize: '0.9rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {msg.contactData.fullName}
+                            </div>
+                            <div style={{ fontSize: '0.72rem', opacity: 0.8, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {msg.contactData.bio || 'Shared Contact'}
+                            </div>
+                          </div>
+                        </div>
+                        {(() => {
+                          const targetChat = (users || []).find(u => u._id === msg.contactData.userId);
+                          if (!targetChat) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedUser(targetChat);
+                              }}
+                              style={{
+                                width: '100%',
+                                padding: '5px 10px',
+                                borderRadius: '6px',
+                                border: '1px solid rgba(92,54,18,0.45)',
+                                background: 'rgba(43,26,10,0.12)',
+                                color: '#2b1a0a',
+                                fontSize: '0.74rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              💬 Message {targetChat.fullName.split(' ')[0]}
+                            </button>
+                          );
+                        })()}
+                        <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end' }}>
+                          <span className="msg-time-label">{formatMessageTime(msg.createdAt)}</span>
+                          {isMine && (
+                            <span className={`msg-checks-label ${isSeen ? 'seen' : isDelivered ? 'delivered' : 'sent'}`}>
+                              {isDelivered ? '✓✓' : '✓'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : msg.messageType === 'poll' && msg.pollData ? (
+                    <div className={shadowWrapClasses} style={shadowWrapStyle}>
+                      <div
+                        className={`msg-bubble msg-bubble-poll ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${paperClasses}`}
+                        style={{ ...paperStyleVars, padding: '13px 18px 10px 18px', flexDirection: 'column', gap: '8px', minWidth: 'min(235px, 66vw)' }}
+                      >
+                        <div style={{ fontWeight: 800, fontSize: '0.92rem', display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
+                          <span>📊</span>
+                          <span>{msg.pollData.question}</span>
+                        </div>
+                        <div style={{ fontSize: '0.68rem', opacity: 0.78, marginTop: '-4px' }}>
+                          {msg.pollData.allowMultiple ? 'Select one or more' : 'Select one'}
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', width: '100%' }}>
+                          {(() => {
+                            const opts = msg.pollData.options || [];
+                            const totalVotes = opts.reduce((acc, o) => acc + (o.votes?.length || 0), 0);
+                            return opts.map((opt, oIdx) => {
+                              const votes = opt.votes || [];
+                              const hasVoted = votes.some(v => (v?._id || v)?.toString() === authUser?._id?.toString());
+                              const pct = totalVotes > 0 ? Math.round((votes.length / totalVotes) * 100) : 0;
+                              return (
+                                <button
+                                  key={oIdx}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    votePoll(msg._id, oIdx);
+                                  }}
+                                  style={{
+                                    position: 'relative',
+                                    overflow: 'hidden',
+                                    width: '100%',
+                                    textAlign: 'left',
+                                    padding: '7px 10px',
+                                    borderRadius: '7px',
+                                    border: hasVoted ? '1.5px solid #4a230d' : '1px solid rgba(92,54,18,0.38)',
+                                    background: 'rgba(43,26,10,0.08)',
+                                    color: 'inherit',
+                                    cursor: 'pointer',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: '8px',
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      position: 'absolute',
+                                      left: 0,
+                                      top: 0,
+                                      bottom: 0,
+                                      width: `${pct}%`,
+                                      background: hasVoted ? 'rgba(92, 54, 18, 0.24)' : 'rgba(92, 54, 18, 0.12)',
+                                      transition: 'width 0.25s ease',
+                                      pointerEvents: 'none',
+                                    }}
+                                  />
+                                  <span style={{ position: 'relative', zIndex: 1, fontSize: '0.8rem', fontWeight: hasVoted ? 700 : 600 }}>
+                                    {hasVoted ? '☑ ' : '☐ '}{opt.text}
+                                  </span>
+                                  <span style={{ position: 'relative', zIndex: 1, fontSize: '0.72rem', fontWeight: 700, opacity: 0.85 }}>
+                                    {votes.length} ({pct}%)
+                                  </span>
+                                </button>
+                              );
+                            });
+                          })()}
+                        </div>
+                        <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end' }}>
+                          <span className="msg-time-label">{formatMessageTime(msg.createdAt)}</span>
+                          {isMine && (
+                            <span className={`msg-checks-label ${isSeen ? 'seen' : isDelivered ? 'delivered' : 'sent'}`}>
+                              {isDelivered ? '✓✓' : '✓'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : msg.messageType === 'sticker' ? (
+                    <div className={shadowWrapClasses} style={shadowWrapStyle}>
+                      <div
+                        className={`msg-bubble msg-bubble-sticker ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${paperClasses}`}
+                        style={{ ...paperStyleVars, padding: '12px 18px 10px 18px', flexDirection: 'column', alignItems: 'center', gap: '4px' }}
+                      >
+                        {msg.stickerUrl ? (
+                          <img
+                            src={msg.stickerUrl}
+                            alt="Sticker"
+                            style={{ width: '110px', height: '110px', objectFit: 'contain', display: 'block', borderRadius: '8px' }}
+                          />
+                        ) : (
+                          <span style={{ fontSize: '3.2rem', lineHeight: 1.1, userSelect: 'none' }}>
+                            {msg.stickerEmoji || '🏴‍☠️'}
+                          </span>
+                        )}
+                        <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end' }}>
+                          <span className="msg-time-label">{formatMessageTime(msg.createdAt)}</span>
+                          {isMine && (
+                            <span className={`msg-checks-label ${isSeen ? 'seen' : isDelivered ? 'delivered' : 'sent'}`}>
+                              {isDelivered ? '✓✓' : '✓'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
                   ) : (() => {
                     const emojiMeta = (!msg.messageType || msg.messageType === 'text') && !msg.image && !msg.mediaUrl
                       ? getEmojiOnlyMeta(msg.text)
@@ -3921,24 +4266,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                     onClick={() => setShowAttachMenu(false)}
                   />
 
-                  <div className="gl-attach-menu" role="menu">
-                    <button
-                      type="button"
-                      id="attach-photos-btn"
-                      className="gl-attach-menu-item"
-                      onClick={() => {
-                        setShowAttachMenu(false);
-                        photoVideoInputRef.current?.click();
-                      }}
-                      role="menuitem"
-                    >
-                      <span className="gl-attach-item-icon">📷</span>
-                      <div className="gl-attach-item-text">
-                        <span className="gl-attach-item-title">Photos & Videos</span>
-                        <span className="gl-attach-item-sub">Images (10MB), Videos (25MB)</span>
-                      </div>
-                    </button>
-
+                  <div className="gl-attach-menu" role="menu" style={{ maxHeight: 'min(74vh, 430px)', overflowY: 'auto', minWidth: '220px' }}>
                     <button
                       type="button"
                       id="attach-docs-btn"
@@ -3949,10 +4277,117 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                       }}
                       role="menuitem"
                     >
-                      <span className="gl-attach-item-icon">📄</span>
+                      <span className="gl-attach-item-icon" style={{ background: 'rgba(139,92,246,0.18)', color: '#A78BFA', borderRadius: '8px', width: '32px', height: '32px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.05rem', flexShrink: 0 }}>📄</span>
                       <div className="gl-attach-item-text">
                         <span className="gl-attach-item-title">Document</span>
                         <span className="gl-attach-item-sub">PDF, DOC, XLS, ZIP (20MB)</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="attach-photos-btn"
+                      className="gl-attach-menu-item"
+                      onClick={() => {
+                        setShowAttachMenu(false);
+                        photoVideoInputRef.current?.click();
+                      }}
+                      role="menuitem"
+                    >
+                      <span className="gl-attach-item-icon" style={{ background: 'rgba(14,165,233,0.18)', color: '#38BDF8', borderRadius: '8px', width: '32px', height: '32px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.05rem', flexShrink: 0 }}>🖼️</span>
+                      <div className="gl-attach-item-text">
+                        <span className="gl-attach-item-title">Photos &amp; videos</span>
+                        <span className="gl-attach-item-sub">Images (10MB), Videos (25MB)</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="attach-camera-btn"
+                      className="gl-attach-menu-item"
+                      onClick={() => {
+                        setShowAttachMenu(false);
+                        setShowCameraModal(true);
+                      }}
+                      role="menuitem"
+                    >
+                      <span className="gl-attach-item-icon" style={{ background: 'rgba(236,72,153,0.18)', color: '#F472B6', borderRadius: '8px', width: '32px', height: '32px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.05rem', flexShrink: 0 }}>📷</span>
+                      <div className="gl-attach-item-text">
+                        <span className="gl-attach-item-title">Camera</span>
+                        <span className="gl-attach-item-sub">Take a photo</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="attach-audio-btn"
+                      className="gl-attach-menu-item"
+                      onClick={() => {
+                        setShowAttachMenu(false);
+                        audioInputRef.current?.click();
+                      }}
+                      role="menuitem"
+                    >
+                      <span className="gl-attach-item-icon" style={{ background: 'rgba(249,115,22,0.18)', color: '#FB923C', borderRadius: '8px', width: '32px', height: '32px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.05rem', flexShrink: 0 }}>🎧</span>
+                      <div className="gl-attach-item-text">
+                        <span className="gl-attach-item-title">Audio</span>
+                        <span className="gl-attach-item-sub">MP3, WAV, M4A, OGG (20MB)</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="attach-contact-btn"
+                      className="gl-attach-menu-item"
+                      onClick={() => {
+                        setShowAttachMenu(false);
+                        setContactSearch('');
+                        if (typeof getAllUsers === 'function') getAllUsers();
+                        setShowContactModal(true);
+                      }}
+                      role="menuitem"
+                    >
+                      <span className="gl-attach-item-icon" style={{ background: 'rgba(6,182,212,0.18)', color: '#22D3EE', borderRadius: '8px', width: '32px', height: '32px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.05rem', flexShrink: 0 }}>👤</span>
+                      <div className="gl-attach-item-text">
+                        <span className="gl-attach-item-title">Contact</span>
+                        <span className="gl-attach-item-sub">Share a pirate profile</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="attach-poll-btn"
+                      className="gl-attach-menu-item"
+                      onClick={() => {
+                        setShowAttachMenu(false);
+                        setPollQuestion('');
+                        setPollOptions(['', '']);
+                        setPollAllowMultiple(false);
+                        setShowPollModal(true);
+                      }}
+                      role="menuitem"
+                    >
+                      <span className="gl-attach-item-icon" style={{ background: 'rgba(245,158,11,0.18)', color: '#FBBF24', borderRadius: '8px', width: '32px', height: '32px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.05rem', flexShrink: 0 }}>📊</span>
+                      <div className="gl-attach-item-text">
+                        <span className="gl-attach-item-title">Poll</span>
+                        <span className="gl-attach-item-sub">Ask a question with choices</span>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="attach-sticker-btn"
+                      className="gl-attach-menu-item"
+                      onClick={() => {
+                        setShowAttachMenu(false);
+                        setShowStickerModal(true);
+                      }}
+                      role="menuitem"
+                    >
+                      <span className="gl-attach-item-icon" style={{ background: 'rgba(16,185,129,0.18)', color: '#34D399', borderRadius: '8px', width: '32px', height: '32px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.05rem', flexShrink: 0 }}>✨</span>
+                      <div className="gl-attach-item-text">
+                        <span className="gl-attach-item-title">New sticker</span>
+                        <span className="gl-attach-item-sub">Send pirate or custom sticker</span>
                       </div>
                     </button>
                   </div>
@@ -3977,6 +4412,35 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                 accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.zip"
                 style={{ display: 'none' }}
                 onChange={handleFilesSelected}
+              />
+              <input
+                ref={audioInputRef}
+                id="chat-audio-input"
+                type="file"
+                multiple
+                accept="audio/*,.mp3,.wav,.ogg,.m4a,.aac,.flac"
+                style={{ display: 'none' }}
+                onChange={handleFilesSelected}
+              />
+              <input
+                ref={cameraInputRef}
+                id="chat-camera-input"
+                type="file"
+                accept="image/*"
+                capture="environment"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  setShowCameraModal(false);
+                  handleFilesSelected(e);
+                }}
+              />
+              <input
+                ref={stickerInputRef}
+                id="chat-sticker-input"
+                type="file"
+                accept="image/*"
+                style={{ display: 'none' }}
+                onChange={handleCustomStickerUpload}
               />
             </div>
 
@@ -4665,27 +5129,81 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
               </button>
             </div>
             <div className="gl-modal-body" style={{ gap: '12px', maxHeight: '70vh', overflowY: 'auto' }}>
-              <input
-                type="text"
-                className="gl-modal-input"
-                placeholder="Search wallpapers..."
-                value={themeSearch}
-                onChange={(e) => setThemeSearch(e.target.value)}
-              />
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <input
+                  type="text"
+                  className="gl-modal-input"
+                  placeholder="Search wallpapers..."
+                  value={themeSearch}
+                  onChange={(e) => setThemeSearch(e.target.value)}
+                  style={{ flex: '1 1 180px', minWidth: 0 }}
+                />
+                <input
+                  ref={themeFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  style={{ display: 'none' }}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file || !selectedUser?._id) return;
+                    try {
+                      const dataUrl = await readAndCompressWallpaperFile(file);
+                      const created = addCustomTheme(dataUrl, file.name);
+                      setChatTheme(selectedUser._id, created.url);
+                      toast.success(`Custom wallpaper "${created.name}" applied!`, { icon: '🖼️' });
+                      setShowThemeModal(false);
+                    } catch (err) {
+                      toast.error(err.message || 'Could not load image');
+                    }
+                  }}
+                />
+                <button
+                  id="upload-custom-theme-btn"
+                  type="button"
+                  onClick={() => themeFileInputRef.current?.click()}
+                  style={{
+                    padding: '9px 14px',
+                    borderRadius: '8px',
+                    border: '1.5px solid #D4A72C',
+                    background: 'linear-gradient(135deg, rgba(212,167,44,0.22), rgba(14,38,66,0.9))',
+                    color: '#F2D477',
+                    fontSize: '0.78rem',
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                  }}
+                >
+                  <span>🖼️</span>
+                  <span>Choose from Computer</span>
+                </button>
+              </div>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '10px' }}>
-                {PRESET_THEMES.filter(t => !themeSearch || t.name.toLowerCase().includes(themeSearch.toLowerCase())).map((theme) => {
+                {[...(customThemes || []), ...PRESET_THEMES].filter(t => !themeSearch || t.name.toLowerCase().includes(themeSearch.toLowerCase())).map((theme) => {
                   const currentUrl = chatThemes?.[selectedUser?._id] || defaultChatTheme;
                   const isActive = currentUrl === theme.url;
                   return (
-                    <button
+                    <div
                       key={theme.id}
-                      type="button"
                       onClick={() => {
                         setChatTheme(selectedUser._id, theme.url);
                         toast.success(`Theme set to "${theme.name}"`, { icon: '🎨' });
                         setShowThemeModal(false);
                       }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          setChatTheme(selectedUser._id, theme.url);
+                          toast.success(`Theme set to "${theme.name}"`, { icon: '🎨' });
+                          setShowThemeModal(false);
+                        }
+                      }}
                       style={{
+                        position: 'relative',
                         borderRadius: '10px',
                         overflow: 'hidden',
                         border: isActive ? '2px solid #F2D477' : '1px solid rgba(212,167,44,0.3)',
@@ -4697,6 +5215,38 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                         textAlign: 'left',
                       }}
                     >
+                      {theme.isCustom && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            removeCustomTheme(theme.id);
+                            toast.success('Removed custom wallpaper');
+                          }}
+                          title="Remove custom wallpaper"
+                          aria-label={`Remove ${theme.name}`}
+                          style={{
+                            position: 'absolute',
+                            top: '5px',
+                            right: '5px',
+                            width: '22px',
+                            height: '22px',
+                            borderRadius: '50%',
+                            border: '1px solid rgba(255,255,255,0.35)',
+                            background: 'rgba(6,17,31,0.85)',
+                            color: '#FF8A8A',
+                            fontSize: '0.72rem',
+                            fontWeight: 800,
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            zIndex: 2,
+                          }}
+                        >
+                          ✕
+                        </button>
+                      )}
                       <div
                         style={{
                           height: '86px',
@@ -4707,9 +5257,9 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                         }}
                       />
                       <div style={{ padding: '6px 8px', fontSize: '0.72rem', fontWeight: 700, color: isActive ? '#F2D477' : '#FFF7E6', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {isActive ? '✓ ' : ''}{theme.name}
+                        {isActive ? '✓ ' : ''}{theme.isCustom ? '🖼️ ' : ''}{theme.name}
                       </div>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
@@ -4798,6 +5348,317 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                 </button>
               </div>
             </form>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── Camera Capture Modal ── */}
+      {showCameraModal && createPortal(
+        <div
+          className="gl-modal-overlay"
+          onClick={(e) => { if (e.target === e.currentTarget) setShowCameraModal(false); }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="gl-modal-card" style={{ maxWidth: '460px', width: '94vw' }}>
+            <div className="gl-modal-header">
+              <h3 className="gl-modal-title" style={{ fontSize: '1rem' }}>📷 CAMERA SNAPSHOT</h3>
+              <button
+                type="button"
+                className="gl-modal-close"
+                onClick={() => setShowCameraModal(false)}
+                aria-label="Close camera modal"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="gl-modal-body" style={{ gap: '12px', alignItems: 'center' }}>
+              {cameraError ? (
+                <p style={{ color: '#FFB4B4', fontSize: '0.84rem', textAlign: 'center', margin: '10px 0' }}>
+                  {cameraError}
+                </p>
+              ) : (
+                <div style={{ width: '100%', borderRadius: '10px', overflow: 'hidden', background: '#030A14', border: '1px solid rgba(212,167,44,0.35)' }}>
+                  <video
+                    ref={cameraVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    style={{ width: '100%', maxHeight: '320px', objectFit: 'cover', display: 'block' }}
+                  />
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: '8px', width: '100%', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => cameraInputRef.current?.click()}
+                  style={{ padding: '8px 14px', borderRadius: '8px', border: '1px solid rgba(212,167,44,0.45)', background: 'rgba(10,30,53,0.8)', color: '#F2D477', fontWeight: 600, fontSize: '0.8rem', cursor: 'pointer' }}
+                >
+                  📁 Pick from Device
+                </button>
+                {!cameraError && (
+                  <button
+                    type="button"
+                    disabled={!isCameraReady}
+                    onClick={handleCaptureCameraPhoto}
+                    style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#D4A72C', color: '#061426', fontWeight: 700, fontSize: '0.82rem', cursor: isCameraReady ? 'pointer' : 'not-allowed', opacity: isCameraReady ? 1 : 0.6 }}
+                  >
+                    📸 Capture Photo
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── Share Contact Modal ── */}
+      {showContactModal && createPortal(
+        <div
+          className="gl-modal-overlay"
+          onClick={(e) => { if (e.target === e.currentTarget) setShowContactModal(false); }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="gl-modal-card" style={{ maxWidth: '420px', width: '94vw' }}>
+            <div className="gl-modal-header">
+              <h3 className="gl-modal-title" style={{ fontSize: '1rem' }}>👤 SHARE CONTACT</h3>
+              <button
+                type="button"
+                className="gl-modal-close"
+                onClick={() => setShowContactModal(false)}
+                aria-label="Close contact modal"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="gl-modal-body" style={{ gap: '10px' }}>
+              <input
+                type="text"
+                className="gl-modal-input"
+                placeholder="Search pirates..."
+                value={contactSearch}
+                onChange={(e) => setContactSearch(e.target.value)}
+                autoFocus
+              />
+              <div style={{ maxHeight: '300px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {(() => {
+                  const map = new Map();
+                  [...(users || []), ...(allUsers || [])].forEach((u) => {
+                    if (u?._id && u._id !== authUser?._id && !map.has(u._id)) map.set(u._id, u);
+                  });
+                  const list = Array.from(map.values()).filter((u) =>
+                    !contactSearch.trim() || u.fullName?.toLowerCase().includes(contactSearch.toLowerCase().trim())
+                  );
+                  if (list.length === 0) {
+                    return <p style={{ textAlign: 'center', color: '#A9A79F', fontSize: '0.82rem', margin: '18px 0' }}>No matching pirates found.</p>;
+                  }
+                  return list.map((u) => (
+                    <button
+                      key={u._id}
+                      type="button"
+                      onClick={() => handleSendContactCard(u)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '10px',
+                        padding: '8px 10px',
+                        borderRadius: '8px',
+                        border: '1px solid rgba(212,167,44,0.28)',
+                        background: 'rgba(8,22,38,0.8)',
+                        color: '#FFF7E6',
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <img
+                        src={u.profilePic || assets.avatar_icon}
+                        alt={u.fullName}
+                        style={{ width: '34px', height: '34px', borderRadius: '50%', objectFit: 'cover', border: '1.5px solid #D4A72C' }}
+                      />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ fontWeight: 700, fontSize: '0.86rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {u.fullName}
+                        </div>
+                        {u.bio && (
+                          <div style={{ fontSize: '0.72rem', color: '#D6BD86', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {u.bio}
+                          </div>
+                        )}
+                      </div>
+                      <span style={{ fontSize: '0.72rem', color: '#F2D477', fontWeight: 700 }}>Send ➜</span>
+                    </button>
+                  ));
+                })()}
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── Create Poll Modal ── */}
+      {showPollModal && createPortal(
+        <div
+          className="gl-modal-overlay"
+          onClick={(e) => { if (e.target === e.currentTarget) setShowPollModal(false); }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="gl-modal-card" style={{ maxWidth: '430px', width: '94vw' }}>
+            <div className="gl-modal-header">
+              <h3 className="gl-modal-title" style={{ fontSize: '1rem' }}>📊 CREATE POLL</h3>
+              <button
+                type="button"
+                className="gl-modal-close"
+                onClick={() => setShowPollModal(false)}
+                aria-label="Close poll modal"
+              >
+                ✕
+              </button>
+            </div>
+            <form className="gl-modal-body" onSubmit={handleSendPoll} style={{ gap: '10px' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.74rem', color: '#F2D477', fontWeight: 700, marginBottom: '4px' }}>Question</label>
+                <input
+                  type="text"
+                  className="gl-modal-input"
+                  placeholder="Ask your question..."
+                  maxLength={200}
+                  value={pollQuestion}
+                  onChange={(e) => setPollQuestion(e.target.value)}
+                  autoFocus
+                />
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <label style={{ fontSize: '0.74rem', color: '#F2D477', fontWeight: 700 }}>Options</label>
+                {pollOptions.map((opt, idx) => (
+                  <div key={idx} style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      className="gl-modal-input"
+                      placeholder={`Option ${idx + 1}`}
+                      maxLength={80}
+                      value={opt}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPollOptions(prev => prev.map((p, i) => (i === idx ? val : p)));
+                      }}
+                      style={{ flex: 1 }}
+                    />
+                    {pollOptions.length > 2 && (
+                      <button
+                        type="button"
+                        onClick={() => setPollOptions(prev => prev.filter((_, i) => i !== idx))}
+                        style={{ background: 'none', border: 'none', color: '#FF8A8A', cursor: 'pointer', fontSize: '0.95rem', padding: '4px' }}
+                        title="Remove option"
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {pollOptions.length < 6 && (
+                  <button
+                    type="button"
+                    onClick={() => setPollOptions(prev => [...prev, ''])}
+                    style={{ alignSelf: 'flex-start', background: 'none', border: 'none', color: '#F2D477', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer', padding: '2px 0' }}
+                  >
+                    + Add option
+                  </button>
+                )}
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.8rem', color: '#D6BD86', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={pollAllowMultiple}
+                  onChange={(e) => setPollAllowMultiple(e.target.checked)}
+                />
+                <span>Allow multiple answers</span>
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '6px' }}>
+                <button
+                  type="button"
+                  onClick={() => setShowPollModal(false)}
+                  style={{ padding: '8px 14px', borderRadius: '8px', border: '1px solid rgba(212,167,44,0.35)', background: 'transparent', color: '#D6BD86', cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSendingPoll}
+                  style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#D4A72C', color: '#061426', fontWeight: 700, cursor: 'pointer', fontSize: '0.82rem' }}
+                >
+                  {isSendingPoll ? 'Sending...' : 'Send Poll'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── Stickers & Custom Sticker Modal ── */}
+      {showStickerModal && createPortal(
+        <div
+          className="gl-modal-overlay"
+          onClick={(e) => { if (e.target === e.currentTarget) setShowStickerModal(false); }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="gl-modal-card" style={{ maxWidth: '400px', width: '94vw' }}>
+            <div className="gl-modal-header">
+              <h3 className="gl-modal-title" style={{ fontSize: '1rem' }}>✨ STICKERS</h3>
+              <button
+                type="button"
+                className="gl-modal-close"
+                onClick={() => setShowStickerModal(false)}
+                aria-label="Close sticker modal"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="gl-modal-body" style={{ gap: '12px' }}>
+              <button
+                type="button"
+                disabled={isUploadingSticker}
+                onClick={() => stickerInputRef.current?.click()}
+                style={{
+                  width: '100%',
+                  padding: '9px 14px',
+                  borderRadius: '8px',
+                  border: '1.5px solid #D4A72C',
+                  background: 'rgba(212,167,44,0.16)',
+                  color: '#F2D477',
+                  fontWeight: 700,
+                  fontSize: '0.82rem',
+                  cursor: 'pointer',
+                }}
+              >
+                {isUploadingSticker ? 'Uploading sticker...' : '🖼️ Upload Custom Image Sticker'}
+              </button>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px' }}>
+                {['🏴‍☠️', '👒', '⚓', '🧭', '⛵', '🪙', '🍖', '⚔️', '🔥', '😂', '❤️', '🥳'].map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => handleSendSticker({ emoji: st })}
+                    style={{
+                      fontSize: '2rem',
+                      padding: '10px',
+                      borderRadius: '10px',
+                      border: '1px solid rgba(212,167,44,0.25)',
+                      background: 'rgba(8,22,38,0.85)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
         </div>,
         document.body

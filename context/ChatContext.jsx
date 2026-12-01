@@ -98,6 +98,70 @@ export const ChatProvider = ({ children }) => {
                 localStorage.setItem('gl_chat_themes', JSON.stringify(updated));
             } catch (e) {
                 console.error(e);
+                toast.error('Browser storage is full. Remove an older custom wallpaper first.');
+            }
+            return updated;
+        });
+    };
+
+    // User-uploaded custom wallpapers from local device (stored in localStorage)
+    const [customThemes, setCustomThemes] = useState(() => {
+        try {
+            const saved = localStorage.getItem('gl_custom_chat_themes');
+            return saved ? JSON.parse(saved) : [];
+        } catch {
+            return [];
+        }
+    });
+
+    const addCustomTheme = (dataUrl, name = 'My Wallpaper') => {
+        const cleanName = (name || 'My Wallpaper').replace(/\.[^/.]+$/, '').slice(0, 40) || 'My Wallpaper';
+        const newTheme = {
+            id: `custom_${Date.now()}`,
+            name: cleanName,
+            preview: dataUrl,
+            url: dataUrl,
+            isCustom: true,
+        };
+        setCustomThemes(prev => {
+            const updated = [newTheme, ...(prev || [])].slice(0, 12);
+            try {
+                localStorage.setItem('gl_custom_chat_themes', JSON.stringify(updated));
+            } catch (e) {
+                console.error(e);
+                toast.error('Storage full! Could not save extra custom wallpaper.');
+            }
+            return updated;
+        });
+        return newTheme;
+    };
+
+    const removeCustomTheme = (themeId) => {
+        setCustomThemes(prev => {
+            const target = (prev || []).find(t => t.id === themeId);
+            const updated = (prev || []).filter(t => t.id !== themeId);
+            try {
+                localStorage.setItem('gl_custom_chat_themes', JSON.stringify(updated));
+            } catch (e) {
+                console.error(e);
+            }
+            if (target?.url) {
+                setChatThemes(curr => {
+                    const next = { ...curr };
+                    let changed = false;
+                    Object.keys(next).forEach(k => {
+                        if (next[k] === target.url) {
+                            delete next[k];
+                            changed = true;
+                        }
+                    });
+                    if (changed) {
+                        try {
+                            localStorage.setItem('gl_chat_themes', JSON.stringify(next));
+                        } catch {}
+                    }
+                    return changed ? next : curr;
+                });
             }
             return updated;
         });
@@ -794,13 +858,17 @@ export const ChatProvider = ({ children }) => {
                 senderId: authUser?._id,
                 senderName: authUser?.fullName || "You",
                 text: payload.text || "",
-                messageType: payload.media?.[0]?.messageType || (payload.image ? 'image' : 'text'),
+                messageType: payload.messageType || payload.media?.[0]?.messageType || (payload.image ? 'image' : 'text'),
                 mediaUrl: payload.media?.[0]?.mediaUrl || payload.image || null,
                 image: payload.image || (payload.media?.[0]?.messageType === 'image' ? payload.media?.[0]?.mediaUrl : null),
                 fileName: payload.media?.[0]?.fileName || null,
                 fileSize: payload.media?.[0]?.fileSize || null,
                 duration: payload.media?.[0]?.duration || 0,
                 waveform: payload.media?.[0]?.waveform || [],
+                contactData: payload.contactData || null,
+                pollData: payload.pollData || null,
+                stickerEmoji: payload.stickerEmoji || null,
+                stickerUrl: payload.stickerUrl || null,
                 replyTo: payload.replyTo,
                 status: 'sending',
                 failedToSend: false,
@@ -1357,6 +1425,10 @@ export const ChatProvider = ({ children }) => {
             setMessages(prev => prev.map(m => m._id === messageId ? { ...m, isStarred } : m));
         });
 
+        socket.on("pollUpdated", ({ messageId, pollData }) => {
+            setMessages(prev => prev.map(m => m._id === messageId ? { ...m, pollData } : m));
+        });
+
         socket.on("messagePinUpdated", ({ messageId, isPinned, pinnedBy, pinnedAt, crewId, senderId, receiverId, pinnedMessage }) => {
             const targetChatId = crewId || (senderId === authUser?._id ? receiverId : senderId);
 
@@ -1443,6 +1515,7 @@ export const ChatProvider = ({ children }) => {
             socket.off("privacyUpdated");
             socket.off("userPrivacyChanged");
             socket.off("messageStarUpdated");
+            socket.off("pollUpdated");
             socket.off("messagePinUpdated");
             socket.off("disappearingUpdated");
             socket.off("statusPosted");
@@ -2047,6 +2120,20 @@ export const ChatProvider = ({ children }) => {
         }
     };
 
+    const votePoll = async (messageId, optionIndex) => {
+        try {
+            const { data } = await axios.post(`/api/messages/${messageId}/vote`, { optionIndex });
+            if (data.success && data.pollData) {
+                setMessages(prev => prev.map(m => m._id === messageId ? { ...m, pollData: data.pollData } : m));
+                return true;
+            }
+            return false;
+        } catch (err) {
+            toast.error(err.response?.data?.message || 'Failed to submit vote');
+            return false;
+        }
+    };
+
     const navigateToChatAndMessage = async (chatId, messageId = null, chatType = null) => {
         if (!chatId) return;
         let target = null;
@@ -2112,7 +2199,7 @@ export const ChatProvider = ({ children }) => {
         sendMessage, setSelectedUser, unseenMessages, setUnseenMessages,
         lastMessages, setLastMessages,
         unreadMentions, setUnreadMentions, firstUnreadMention, setFirstUnreadMention,
-        chatThemes, setChatTheme, PRESET_THEMES, chatThemeFit, setChatThemeFit,
+        chatThemes, setChatTheme, customThemes, addCustomTheme, removeCustomTheme, PRESET_THEMES, chatThemeFit, setChatThemeFit,
         defaultChatTheme, setDefaultChatTheme,
         typingUsers, sendTyping, stopTyping,
         hasMoreMessages, setHasMoreMessages, isLoadingOlder, loadMessagesAround,
@@ -2125,7 +2212,7 @@ export const ChatProvider = ({ children }) => {
         starMessage, unstarMessage, getStarredMessages,
         pinnedMessages, getPinnedMessages, pinMessage, unpinMessage,
         chatSettingsMap, unlockedChatTokens, fetchAllChatSettings, updateChatAction, updateMuteChat, verifyChatPin,
-        markAllAsRead,
+        markAllAsRead, votePoll,
         disappearingSettings, getDisappearingSetting, updateDisappearingSetting,
         statusFeed, isStatusLoading, fetchStatusFeed, fetchUserStatuses,
         createStatus, recordStatusView, getStatusViewers, deleteStatus, replyToStatus,

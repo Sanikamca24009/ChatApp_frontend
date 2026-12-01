@@ -183,7 +183,7 @@ const HomePage = () => {
             className="gl-chat-wrapper"
             style={{
               flex: 1,
-              minWidth: isPhone ? '100%' : '320px',
+              minWidth: isPhone ? '100%' : 0,
               height: '100%',
               maxHeight: '100dvh',
               overflow: 'hidden',

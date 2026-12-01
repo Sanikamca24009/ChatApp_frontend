@@ -815,7 +815,7 @@ const LoginPage = () => {
             </button>
 
             {/* Switch between Sign Up and Login */}
-            <div style={{ textAlign: 'center', marginTop: '2px' }}>
+            <div style={{ textAlign: 'center', marginTop: '12px', paddingTop: '2px' }}>
               {isSignUp ? (
                 <p
                   style={{
@@ -834,6 +834,7 @@ const LoginPage = () => {
                     tabIndex={0}
                     onKeyDown={(e) => e.key === 'Enter' && switchToLogin()}
                     style={{
+                      marginLeft: '4px',
                       color: '#B31B24',
                       fontWeight: 800,
                       cursor: 'pointer',
@@ -851,29 +852,31 @@ const LoginPage = () => {
                 <p
                   style={{
                     margin: 0,
-                    fontSize: '0.84rem',
+                    fontSize: '0.85rem',
                     color: '#2A180C',
                     fontFamily: "'Outfit', sans-serif",
                     fontWeight: 500,
+                    lineHeight: 1.5,
                   }}
                 >
-                  Don't have an account?{' '}
+                  Don&apos;t have an account? Create an account{' '}
                   <span
                     onClick={switchToSignup}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => e.key === 'Enter' && switchToSignup()}
                     style={{
+                      display: 'inline-block',
+                      marginLeft: '6px',
                       color: '#9E1720',
-                      fontWeight: 700,
+                      fontWeight: 800,
                       cursor: 'pointer',
-                      textDecoration: 'none',
+                      textDecoration: 'underline',
+                      textUnderlineOffset: '3px',
                       transition: 'color 0.15s ease',
                     }}
-                    onMouseEnter={(e) => (e.currentTarget.style.textDecoration = 'underline')}
-                    onMouseLeave={(e) => (e.currentTarget.style.textDecoration = 'none')}
                   >
-                    Create an account Click here
+                    Click here
                   </span>
                 </p>
               )}

@@ -12,6 +12,10 @@ export const ALLOWED_DOC_EXTENSIONS = [
 export const MAX_IMAGE_SIZE = 10 * 1024 * 1024; // 10MB
 export const MAX_VIDEO_SIZE = 25 * 1024 * 1024; // 25MB
 export const MAX_DOC_SIZE = 20 * 1024 * 1024;   // 20MB
+export const MAX_AUDIO_SIZE = 20 * 1024 * 1024; // 20MB
+export const ALLOWED_AUDIO_EXTENSIONS = [
+  "mp3", "wav", "ogg", "m4a", "aac", "webm", "flac"
+];
 
 /**
  * Validates a single file before attempting compression or upload.
@@ -34,6 +38,13 @@ export function validateFileForUpload(file) {
   if (mime.startsWith("video/")) {
     if (file.size > MAX_VIDEO_SIZE) {
       return `Video exceeds 25MB limit (${(file.size / (1024 * 1024)).toFixed(1)}MB)`;
+    }
+    return null;
+  }
+
+  if (mime.startsWith("audio/") || ALLOWED_AUDIO_EXTENSIONS.includes(ext)) {
+    if (file.size > MAX_AUDIO_SIZE) {
+      return `Audio exceeds 20MB limit (${(file.size / (1024 * 1024)).toFixed(1)}MB)`;
     }
     return null;
   }

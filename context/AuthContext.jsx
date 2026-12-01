@@ -13,7 +13,16 @@ import ColdStartScreen from "../src/components/ColdStartScreen";
 // Configure default axios baseURL
 axios.defaults.baseURL = backendUrl;
 
-export const AuthContext = createContext();
+const AUTH_CTX_KEY = "__STRAWCHAT_AUTH_CONTEXT__";
+export const AuthContext =
+    (typeof window !== "undefined" && window[AUTH_CTX_KEY]) ||
+    (() => {
+        const ctx = createContext({});
+        if (typeof window !== "undefined") {
+            window[AUTH_CTX_KEY] = ctx;
+        }
+        return ctx;
+    })();
 
 export const AuthProvider = ({ children }) => {
     const [token, setToken] = useState(localStorage.getItem("token"));

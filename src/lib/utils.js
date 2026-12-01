@@ -267,3 +267,52 @@ export function getPaperBubbleMeta(id) {
     rotation: `${rotation}deg`,
   };
 }
+
+/**
+ * Read a user-selected image file and compress/resize it cleanly to a JPEG Data URL
+ * suitable for persistent localStorage chat wallpaper storage.
+ */
+export function readAndCompressWallpaperFile(file, maxDimension = 1600, quality = 0.84) {
+  return new Promise((resolve, reject) => {
+    if (!file || !file.type?.startsWith('image/')) {
+      reject(new Error('Please select a valid image file (PNG, JPG, WEBP, GIF).'));
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      reject(new Error('Wallpaper image must be smaller than 15MB.'));
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read selected image file.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Could not decode selected image.'));
+      img.onload = () => {
+        try {
+          let { width, height } = img;
+          if (width > maxDimension || height > maxDimension) {
+            if (width >= height) {
+              height = Math.round((height * maxDimension) / width);
+              width = maxDimension;
+            } else {
+              width = Math.round((width * maxDimension) / height);
+              height = maxDimension;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, width);
+          canvas.height = Math.max(1, height);
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const dataUrl = canvas.toDataURL('image/jpeg', quality);
+          resolve(dataUrl);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}

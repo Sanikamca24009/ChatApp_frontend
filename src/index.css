@@ -1108,9 +1108,46 @@ body {
   box-shadow: 0 0 0 1px #8C6A1A, 0 8px 32px rgba(0,0,0,0.8);
   position: relative;
   height: 100%;
+  width: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  container-type: inline-size;
+}
+
+.gl-bottle-ui {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.gl-bottle-glass {
+  display: flex;
+  align-items: center;
+  padding: 3px 8px 3px 4px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(16, 42, 72, 0.9), rgba(6, 18, 32, 0.95));
+  border: 1.5px solid rgba(212, 167, 44, 0.55);
+  box-shadow: inset 0 1px 2px rgba(255, 240, 190, 0.16), 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+.gl-bottle-inner-content {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@container (max-width: 265px) {
+  .gl-bottle-user-meta {
+    display: none !important;
+  }
+  .gl-bottle-glass {
+    padding: 3px !important;
+  }
+  .gl-sidebar-cta-row {
+    grid-template-columns: 1fr !important;
+  }
 }
 
 .gl-sidebar::before {
@@ -1151,24 +1188,26 @@ body {
 .gl-brand-title {
   font-family: 'Cinzel', serif;
   font-weight: 800;
-  font-size: 1.15rem;
+  font-size: clamp(0.84rem, 3.6cqi, 1.08rem);
   background: linear-gradient(135deg, var(--gold-bright) 0%, var(--gold-mid) 50%, var(--gold-dim) 100%);
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   background-clip: text;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.05em;
   text-shadow: none;
+  white-space: nowrap;
   margin: 0;
 }
 
 .gl-brand-sub {
   font-family: 'Cinzel', serif;
   font-weight: 500;
-  font-size: 0.55rem;
-  letter-spacing: 0.35em;
+  font-size: clamp(0.45rem, 1.9cqi, 0.54rem);
+  letter-spacing: 0.22em;
   color: var(--gold-dim);
   opacity: 0.85;
   text-transform: uppercase;
+  white-space: nowrap;
   margin: 0;
 }
 
@@ -1182,9 +1221,10 @@ body {
   border-radius: 8px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
+  gap: 7px;
+  padding: 8px 10px;
   transition: border-color 0.2s;
+  min-width: 0;
 }
 
 .gl-search:focus-within {
@@ -1197,9 +1237,11 @@ body {
   border: none;
   outline: none;
   color: var(--text-primary);
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-family: 'Outfit', sans-serif;
   flex: 1;
+  min-width: 0;
+  width: 100%;
 }
 
 .gl-search input::placeholder {
@@ -1696,6 +1738,8 @@ body {
 
 .gl-composer-input {
   flex: 1;
+  min-width: 0;
+  width: 100%;
   background: transparent;
   border: none;
   outline: none;
@@ -2268,6 +2312,14 @@ body {
 
 /* ── 1. PHONE BREAKPOINT (< 768px): One Pane At A Time & Touch Friendly ── */
 @media (max-width: 767px) {
+  .gl-sidebar-wrapper {
+    padding-right: 0 !important;
+  }
+
+  .gl-chat-wrapper {
+    padding: 0 !important;
+  }
+
   .gl-chat-back-btn {
     display: flex !important;
   }
