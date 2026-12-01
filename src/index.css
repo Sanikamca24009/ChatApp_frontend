@@ -3980,6 +3980,13 @@ body {
    DATE SEPARATORS (PARCHMENT PILL WITH GOLD BORDER)
    ====================================================== */
 
+.gl-day-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+
 .gl-date-separator {
   position: sticky;
   top: 0;

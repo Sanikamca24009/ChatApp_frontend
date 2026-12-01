@@ -2807,48 +2807,65 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
           </div>
         )}
 
-        {messages.map((msg, index) => {
-          const isMine = msg.senderId === authUser._id;
-          const prevMsg = index > 0 ? messages[index - 1] : null;
-          const showDateSeparator = index === 0 || isDifferentCalendarDay(prevMsg?.createdAt, msg.createdAt);
-          const dateLabel = showDateSeparator ? formatDateSeparator(msg.createdAt) : null;
-          const senderPic = isMine
-            ? (authUser?.profilePic || assets.avatar_icon)
-            : (msg.senderPic || selectedUser?.profilePic || assets.avatar_icon);
+        {(() => {
+          const dayGroups = [];
+          messages.forEach((msg, index) => {
+            const prevMsg = index > 0 ? messages[index - 1] : null;
+            if (index === 0 || isDifferentCalendarDay(prevMsg?.createdAt, msg.createdAt)) {
+              const dateLabel = formatDateSeparator(msg.createdAt);
+              const dateKey = msg.createdAt
+                ? `${new Date(msg.createdAt).toDateString()}_${index}`
+                : `day_${index}`;
+              dayGroups.push({
+                key: dateKey,
+                dateLabel,
+                items: [],
+              });
+            }
+            dayGroups[dayGroups.length - 1].items.push({ msg, index });
+          });
 
-          const isSeen = selectedUser?.isGroup
-            ? Boolean(msg.seen || (msg.seenBy && msg.seenBy.some(id => id.toString() !== authUser?._id?.toString())))
-            : (msg.status === 'seen' || Boolean(msg.seen));
-
-          const isDelivered = isSeen || (msg.status === 'delivered');
-          const isSystemMsg = Boolean(
-            msg.isSystem ||
-            msg.senderRole === 'System' ||
-            (msg.text && msg.text.includes("assembled!") && msg.text.includes("Let's set sail!"))
-          );
-          const isCrewSystemMsg = Boolean(msg.crewId && isSystemMsg);
-          const paperMeta = getPaperBubbleMeta(msg._id || msg.tempId || index);
-          const paperDirectionClass = isSystemMsg ? 'paper--system' : (isMine ? 'paper--sent' : 'paper--received');
-          const paperClasses = `paper ${paperDirectionClass} paper-edge-${paperMeta.edgeVariant}`;
-          const paperStyleVars = {
-            '--paper-x': paperMeta.x,
-            '--paper-y': paperMeta.y,
-            '--paper-flip': paperMeta.flip,
-          };
-          const shadowWrapClasses = `paper-shadow-wrap ${isSystemMsg ? 'paper-shadow-system' : (isMine ? 'paper-shadow-outgoing' : 'paper-shadow-incoming')} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`;
-          const shadowWrapStyle = {
-            transform: isSystemMsg ? 'none' : `rotate(${paperMeta.rotation})`,
-          };
-
-          return (
-            <React.Fragment key={msg._id || index}>
-              {showDateSeparator && dateLabel && (
+          return dayGroups.map((group) => (
+            <div key={group.key} className="gl-day-group">
+              {group.dateLabel && (
                 <div className="gl-date-separator">
-                  <span className="gl-date-separator-pill">{dateLabel}</span>
+                  <span className="gl-date-separator-pill">{group.dateLabel}</span>
                 </div>
               )}
-              <div
-                style={{
+              {group.items.map(({ msg, index }) => {
+                const isMine = msg.senderId === authUser._id;
+                const senderPic = isMine
+                  ? (authUser?.profilePic || assets.avatar_icon)
+                  : (msg.senderPic || selectedUser?.profilePic || assets.avatar_icon);
+
+                const isSeen = selectedUser?.isGroup
+                  ? Boolean(msg.seen || (msg.seenBy && msg.seenBy.some(id => id.toString() !== authUser?._id?.toString())))
+                  : (msg.status === 'seen' || Boolean(msg.seen));
+
+                const isDelivered = isSeen || (msg.status === 'delivered');
+                const isSystemMsg = Boolean(
+                  msg.isSystem ||
+                  msg.senderRole === 'System' ||
+                  (msg.text && msg.text.includes("assembled!") && msg.text.includes("Let's set sail!"))
+                );
+                const isCrewSystemMsg = Boolean(msg.crewId && isSystemMsg);
+                const paperMeta = getPaperBubbleMeta(msg._id || msg.tempId || index);
+                const paperDirectionClass = isSystemMsg ? 'paper--system' : (isMine ? 'paper--sent' : 'paper--received');
+                const paperClasses = `paper ${paperDirectionClass} paper-edge-${paperMeta.edgeVariant}`;
+                const paperStyleVars = {
+                  '--paper-x': paperMeta.x,
+                  '--paper-y': paperMeta.y,
+                  '--paper-flip': paperMeta.flip,
+                };
+                const shadowWrapClasses = `paper-shadow-wrap ${isSystemMsg ? 'paper-shadow-system' : (isMine ? 'paper-shadow-outgoing' : 'paper-shadow-incoming')} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`;
+                const shadowWrapStyle = {
+                  transform: isSystemMsg ? 'none' : `rotate(${paperMeta.rotation})`,
+                };
+
+                return (
+                  <React.Fragment key={msg._id || index}>
+                    <div
+                      style={{
                   display: 'flex',
                   alignItems: 'flex-end',
                   gap: '8px',
@@ -3959,10 +3976,13 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                   }}
                 />
               )}
+                  </div>
+                </React.Fragment>
+                );
+              })}
             </div>
-          </React.Fragment>
-          );
-        })}
+          ));
+        })()}
       </div>
 
       {/* ── Floating Controls: Scroll-To-Bottom & Unread Mention Jump ── */}
