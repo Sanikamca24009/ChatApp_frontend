@@ -2,10 +2,16 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 
 // Unified backend server URL from environment
-export const backendUrl = import.meta.env.VITE_BACKEND_URL || import.meta.env.VITE_SERVER_URL || '';
+export const backendUrl = import.meta.env.VITE_BACKEND_URL || import.meta.env.VITE_SERVER_URL || import.meta.env.VITE_BASE_URL || '';
 
 // Configure default axios for backward compatibility
 axios.defaults.baseURL = backendUrl;
+
+// Dedicated plain axios client for /health probes (no auth header preflight, no retry stacking)
+export const healthClient = axios.create({
+    baseURL: backendUrl,
+    timeout: 8000,
+});
 
 // Create configured custom axios instance
 export const api = axios.create({

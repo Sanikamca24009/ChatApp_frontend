@@ -1,6 +1,6 @@
 import { createContext, useEffect, useState, useRef, useCallback } from "react";
 import axios from 'axios';
-import { api, backendUrl, registerSessionExpiredHandler } from "../src/lib/axios";
+import { api, backendUrl, healthClient, registerSessionExpiredHandler } from "../src/lib/axios";
 import toast from "react-hot-toast";
 import { io } from 'socket.io-client';
 import {
@@ -23,22 +23,37 @@ export const AuthProvider = ({ children }) => {
     const [isServerWaking, setIsServerWaking] = useState(false);
     const [coldStartSeconds, setColdStartSeconds] = useState(0);
     const [isRetryingWake, setIsRetryingWake] = useState(false);
+    const [wakeError, setWakeError] = useState(null);
 
     const socketRef = useRef(null);
     const isInitialConnectRef = useRef(true);
     const pingIntervalRef = useRef(null);
+    const isPingingHealthRef = useRef(false);
 
-    // Health ping probe for Render free instance cold start
+    // Health ping probe for Render free instance cold start (distinguishes sleep vs CORS block)
     const pingHealth = useCallback(async () => {
+        if (isPingingHealthRef.current) return { pending: true };
+        isPingingHealthRef.current = true;
         try {
-            const res = await axios.get("/health", { timeout: 8000 });
-            if (res.data && (res.data.status === "ok" || res.status === 200)) {
-                return true;
+            const res = await healthClient.get("/health");
+            if (res.data && typeof res.data === "object" && res.data.status === "ok") {
+                return { ok: true };
             }
-        } catch {
-            return false;
+            return { ok: false, reason: "invalid_response" };
+        } catch (err) {
+            const status = err?.response?.status;
+            const msg = err?.response?.data?.message || err?.message || "";
+            if (status === 403 || msg.includes("CORS origin not allowed")) {
+                return {
+                    ok: false,
+                    reason: "cors",
+                    message: msg || `Origin ${window.location.origin} is blocked by backend CORS (CLIENT_URL).`
+                };
+            }
+            return { ok: false, reason: "network" };
+        } finally {
+            isPingingHealthRef.current = false;
         }
-        return false;
     }, []);
 
     // Check if user is authenticated with backoff on network/5xx errors
@@ -206,23 +221,34 @@ export const AuthProvider = ({ children }) => {
         let secondsCounter = null;
 
         const probeServer = async () => {
-            const isAwake = await pingHealth();
-            if (!isAwake && isMounted) {
+            const result = await pingHealth();
+            if (!result.ok && !result.pending && isMounted) {
                 setIsServerWaking(true);
+                if (result.reason === "cors") {
+                    setWakeError(result.message);
+                } else {
+                    setWakeError(null);
+                }
+
                 secondsCounter = setInterval(() => {
                     setColdStartSeconds((s) => s + 1);
                 }, 1000);
 
                 pingIntervalRef.current = setInterval(async () => {
-                    const awakeNow = await pingHealth();
-                    if (awakeNow && isMounted) {
+                    const retryResult = await pingHealth();
+                    if (!isMounted || retryResult.pending) return;
+
+                    if (retryResult.ok) {
                         setIsServerWaking(false);
+                        setWakeError(null);
                         clearInterval(secondsCounter);
                         clearInterval(pingIntervalRef.current);
                         pingIntervalRef.current = null;
                         if (localStorage.getItem("token")) {
                             checkAuth();
                         }
+                    } else if (retryResult.reason === "cors") {
+                        setWakeError(retryResult.message);
                     }
                 }, 4000);
             }
@@ -240,13 +266,18 @@ export const AuthProvider = ({ children }) => {
     const handleManualWakeRetry = async () => {
         setIsRetryingWake(true);
         try {
-            const awake = await pingHealth();
-            if (awake) {
+            const result = await pingHealth();
+            if (result.ok) {
                 setIsServerWaking(false);
+                setWakeError(null);
                 if (localStorage.getItem("token")) {
                     checkAuth();
                 }
-            } else {
+            } else if (result.reason === "cors") {
+                setWakeError(result.message);
+                toast.error('Blocked by backend CORS settings (CLIENT_URL)', { id: 'wake-retry-toast' });
+            } else if (!result.pending) {
+                setWakeError(null);
                 toast('Still waking the engines... hang tight!', { icon: '⚓', id: 'wake-retry-toast' });
             }
         } finally {
@@ -367,6 +398,8 @@ export const AuthProvider = ({ children }) => {
                     elapsedSeconds={coldStartSeconds}
                     onRetry={handleManualWakeRetry}
                     isRetrying={isRetryingWake}
+                    wakeError={wakeError}
+                    backendUrl={backendUrl}
                 />
             )}
             { children }

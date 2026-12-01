@@ -5,9 +5,10 @@ import React from 'react';
  * Shown while waiting for Render's free web service instance to wake from sleep.
  * Features elapsed time tracking, animated progress, and manual retry.
  */
-const ColdStartScreen = ({ elapsedSeconds = 0, onRetry, isRetrying }) => {
+const ColdStartScreen = ({ elapsedSeconds = 0, onRetry, isRetrying, wakeError, backendUrl }) => {
   // Approximate a 60-second wake-up curve
-  const progressPercent = Math.min(95, Math.max(5, (elapsedSeconds / 60) * 100));
+  const progressPercent = wakeError ? 100 : Math.min(95, Math.max(5, (elapsedSeconds / 60) * 100));
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
 
   return (
     <div
@@ -77,7 +78,7 @@ const ColdStartScreen = ({ elapsedSeconds = 0, onRetry, isRetrying }) => {
             textShadow: '0 2px 12px rgba(0, 0, 0, 0.8)',
           }}
         >
-          Waking the Ship's Engines...
+          {wakeError ? 'Connection Blocked by CORS' : "Waking the Ship's Engines..."}
         </h1>
 
         {/* Subtitle / explanation */}
@@ -85,12 +86,22 @@ const ColdStartScreen = ({ elapsedSeconds = 0, onRetry, isRetrying }) => {
           style={{
             fontSize: '0.92rem',
             lineHeight: 1.6,
-            color: '#D6BD86',
+            color: wakeError ? '#FFB4B4' : '#D6BD86',
             margin: '0 0 24px 0',
           }}
         >
-          StrawChat's backend is hosted on Render's free tier. When sleeping, waking the ship's engines can take up to a minute.
-          Please hold tight — we're setting sail momentarily!
+          {wakeError ? (
+            <>
+              The backend at <strong>{backendUrl || 'same origin'}</strong> is awake, but blocked requests from{' '}
+              <strong>{currentOrigin}</strong>. Add <code>{currentOrigin}</code> to your backend{' '}
+              <code>CLIENT_URL</code> environment variable on Render and redeploy.
+            </>
+          ) : (
+            <>
+              StrawChat's backend is hosted on Render's free tier. When sleeping, waking the ship's engines can take up to a minute.
+              Please hold tight — we're setting sail momentarily!
+            </>
+          )}
         </p>
 
         {/* Progress bar container */}
@@ -127,7 +138,13 @@ const ColdStartScreen = ({ elapsedSeconds = 0, onRetry, isRetrying }) => {
             marginBottom: '26px',
           }}
         >
-          <span>Connecting to server...</span>
+          <span>
+            {wakeError
+              ? 'Backend rejected origin (403 CORS)'
+              : elapsedSeconds > 75
+                ? `Still trying to reach ${backendUrl || 'server'}...`
+                : 'Connecting to server...'}
+          </span>
           <span style={{ fontWeight: 600, color: '#F5D37B' }}>
             {elapsedSeconds}s elapsed
           </span>
