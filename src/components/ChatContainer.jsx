@@ -2047,6 +2047,9 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
             aria-label={`Active chat: ${selectedUser.fullName}`}
             style={{ cursor: 'pointer' }}
           >
+            {/* Glass Message-in-a-Bottle Frame */}
+            <span className="gl-bottle-backdrop" aria-hidden="true" />
+
             {/* Avatar Slot with Ornate Gold Ring */}
             <div className="gl-contact-avatar-slot">
               {selectedUser.isGroup ? (

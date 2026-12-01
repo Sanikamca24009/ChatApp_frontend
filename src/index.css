@@ -1425,7 +1425,7 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 8px 16px;
+  padding: 5px 14px;
   border: 1.5px solid #D4A72C;
   border-radius: 12px;
   background: rgba(6, 18, 32, 0.88);
@@ -1438,53 +1438,71 @@ body {
 }
 
 /* ======================================================
-   GRAND LINE CONTACT PLAQUE (CLEAN & RESILIENT)
+   GRAND LINE CONTACT PLAQUE (MESSAGE-IN-A-BOTTLE)
    ====================================================== */
 
 .gl-contact-plaque {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 4px 14px 4px 6px;
-  background: linear-gradient(135deg, rgba(14, 38, 66, 0.8) 0%, rgba(6, 20, 36, 0.94) 100%);
-  border: 1.5px solid #D4A72C;
-  border-radius: 28px;
-  box-shadow:
-    inset 0 1px 3px rgba(255, 235, 160, 0.35),
-    inset 0 -1px 3px rgba(0, 0, 0, 0.6),
-    0 2px 10px rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  min-width: 0;
+  gap: 9px;
+  height: 66px;
+  padding: 4px 54px 10px 26px;
+  background: transparent;
+  border: none;
+  min-width: 210px;
   max-width: 100%;
+  transition: transform 0.2s ease;
+}
+
+.gl-bottle-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  box-sizing: border-box;
+  border-style: solid;
+  border-color: transparent;
+  border-width: 0 50px 0 71px;
+  border-image-source: url('./assets/contact-bottle.webp');
+  border-image-slice: 0 197 0 278 fill;
+  border-image-width: 0 50px 0 71px;
+  border-image-repeat: stretch;
+  filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.72));
+  transition: filter 0.22s ease;
+}
+
+.gl-contact-plaque:hover .gl-bottle-backdrop {
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.85)) drop-shadow(0 0 10px rgba(212, 167, 44, 0.35));
 }
 
 .gl-contact-avatar-slot {
   flex-shrink: 0;
   position: relative;
+  z-index: 2;
 }
 
 .gl-contact-avatar-img {
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   border: 2px solid #D4A72C;
   object-fit: cover;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6), 0 0 8px rgba(212, 167, 44, 0.3);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.7), 0 0 8px rgba(212, 167, 44, 0.35);
   display: block;
 }
 
 .gl-contact-avatar-group {
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   border: 2px solid #D4A72C;
   background: radial-gradient(circle, #7D1822 0%, #3B0A10 70%, #150306 100%);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 1.25rem;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.6), 0 0 8px rgba(212, 167, 44, 0.3);
+  font-size: 1.08rem;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.7), 0 0 8px rgba(212, 167, 44, 0.35);
 }
 
 .gl-bottle-online-dot {
@@ -1504,19 +1522,21 @@ body {
   flex-direction: column;
   flex: 1 1 auto;
   min-width: 0;
-  line-height: 1.2;
+  line-height: 1.18;
+  position: relative;
+  z-index: 2;
 }
 
 .gl-contact-title {
   font-family: 'Cinzel', serif;
-  font-size: 0.96rem;
+  font-size: 0.92rem;
   font-weight: 700;
   color: #FFF7E6;
   letter-spacing: 0.04em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
 }
 
 .gl-bottle-crew-badge {
@@ -2340,24 +2360,38 @@ body {
     padding-bottom: 8px !important;
   }
 
-  /* Compact Contact Plaque on Phone */
+  /* Compact Message-in-a-Bottle Plaque on Phone */
   .gl-contact-plaque {
-    padding: 3px 8px !important;
-    gap: 8px !important;
+    height: 54px !important;
+    min-width: 0 !important;
+    padding: 3px 42px 8px 20px !important;
+    gap: 7px !important;
     max-width: 100% !important;
   }
 
+  .gl-bottle-backdrop {
+    border-width: 0 41px 0 58px !important;
+    border-image-width: 0 41px 0 58px !important;
+  }
+
+  .gl-contact-avatar-img,
+  .gl-contact-avatar-group {
+    width: 28px !important;
+    height: 28px !important;
+    font-size: 0.9rem !important;
+  }
+
   .gl-contact-title {
-    font-size: 0.88rem !important;
-    max-width: clamp(100px, 34vw, 180px) !important;
+    font-size: 0.84rem !important;
+    max-width: clamp(72px, 30vw, 175px) !important;
     overflow: hidden !important;
     text-overflow: ellipsis !important;
     white-space: nowrap !important;
   }
 
   .gl-contact-sub {
-    font-size: 0.68rem !important;
-    max-width: clamp(100px, 34vw, 180px) !important;
+    font-size: 0.64rem !important;
+    max-width: clamp(72px, 32vw, 180px) !important;
   }
 
   /* Message bubbles max-width about 85% on phone */
