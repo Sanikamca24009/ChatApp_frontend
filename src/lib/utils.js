@@ -242,3 +242,28 @@ export function getEmojiAnimationClass(emojiText) {
   // Default pop/bounce for others
   return 'gl-anim-pop';
 }
+
+/**
+ * Deterministically compute per-message parchment paper crop, flip, torn-edge variant, and tilt angle.
+ */
+export function getPaperBubbleMeta(id) {
+  const str = String(id || '0');
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const positiveHash = hash >>> 0;
+  const x = (positiveHash * 37) % 101;
+  const y = (positiveHash * 53) % 101;
+  const edgeVariant = (positiveHash % 3) + 1;
+  const flip = ((positiveHash >>> 3) & 1) === 1 ? -1 : 1;
+  const rotation = (((positiveHash % 25) - 12) / 10).toFixed(2);
+  return {
+    x: `${x}%`,
+    y: `${y}%`,
+    edgeVariant,
+    flip,
+    rotation: `${rotation}deg`,
+  };
+}

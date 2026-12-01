@@ -54,6 +54,9 @@ export const ChatProvider = ({ children }) => {
     const [isLoadingOlder, setIsLoadingOlder] = useState(false);
     const [targetJumpMessageId, setTargetJumpMessageId] = useState(null);
     const [disappearingSettings, setDisappearingSettings] = useState({});
+    const [pinnedMessages, setPinnedMessages] = useState({});
+    const [chatSettingsMap, setChatSettingsMap] = useState({});
+    const [unlockedChatTokens, setUnlockedChatTokens] = useState({});
     const [blockedUsers, setBlockedUsers] = useState([]);
     const [privacySettings, setPrivacySettings] = useState({
         lastSeen: "Everyone",
@@ -519,7 +522,9 @@ export const ChatProvider = ({ children }) => {
                 ? `/api/crews/${targetId}/messages?limit=30${before ? `&before=${before}` : ''}`
                 : `/api/messages/${targetId}?limit=30${before ? `&before=${before}` : ''}`;
 
-            const { data } = await axios.get(url);
+            const lockToken = unlockedChatTokens[targetId];
+            const reqConfig = lockToken ? { headers: { 'x-chat-lock-token': lockToken } } : undefined;
+            const { data } = await axios.get(url, reqConfig);
             if (data.success) {
                 if (data.serverTime) {
                     serverTimeOffsetRef.current = data.serverTime - Date.now();
@@ -564,7 +569,9 @@ export const ChatProvider = ({ children }) => {
             const url = chat?.isGroup
                 ? `/api/crews/${chat._id}/messages/around/${messageId}`
                 : `/api/messages/around/${messageId}`;
-            const { data } = await axios.get(url);
+            const lockToken = chat?._id ? unlockedChatTokens[chat._id] : null;
+            const reqConfig = lockToken ? { headers: { 'x-chat-lock-token': lockToken } } : undefined;
+            const { data } = await axios.get(url, reqConfig);
             if (data.success) {
                 if (data.serverTime) {
                     serverTimeOffsetRef.current = data.serverTime - Date.now();
@@ -657,6 +664,76 @@ export const ChatProvider = ({ children }) => {
             return data;
         } catch (error) {
             return { success: false, message: error.response?.data?.message || error.message, status: error.response?.status };
+        }
+    };
+
+    // Fetch active pinned messages for a conversation
+    const getPinnedMessages = useCallback(async (chatId) => {
+        if (!chatId) return { success: false };
+        try {
+            const { data } = await axios.get(`/api/messages/pinned/${chatId}`);
+            if (data.success) {
+                setPinnedMessages(prev => ({
+                    ...prev,
+                    [chatId]: data.pinnedMessages || []
+                }));
+            }
+            return data;
+        } catch (error) {
+            return { success: false, message: error.response?.data?.message || error.message };
+        }
+    }, [axios]);
+
+    // Pin a message in the conversation
+    const pinMessage = async (messageId) => {
+        try {
+            const { data } = await axios.post(`/api/messages/${messageId}/pin`);
+            if (data.success) {
+                const pinnedMsg = data.pinnedMessage;
+                const targetChatId = pinnedMsg?.crewId || (pinnedMsg?.senderId === authUser?._id ? pinnedMsg?.receiverId : pinnedMsg?.senderId) || selectedUserRef.current?._id;
+                setMessages(prev => prev.map(m => m._id === messageId ? { ...m, isPinned: true, pinnedBy: pinnedMsg?.pinnedBy, pinnedAt: pinnedMsg?.pinnedAt } : m));
+                if (targetChatId && pinnedMsg) {
+                    setPinnedMessages(prev => {
+                        const existing = prev[targetChatId] || [];
+                        const filtered = existing.filter(p => p._id !== messageId);
+                        return {
+                            ...prev,
+                            [targetChatId]: [pinnedMsg, ...filtered].slice(0, 5)
+                        };
+                    });
+                }
+                toast.success("Message pinned", { icon: "📌" });
+                return data;
+            }
+            toast.error(data.message || "Failed to pin message");
+            return data;
+        } catch (error) {
+            toast.error(error.response?.data?.message || error.message);
+            return { success: false, message: error.response?.data?.message || error.message };
+        }
+    };
+
+    // Unpin a message in the conversation
+    const unpinMessage = async (messageId) => {
+        try {
+            const { data } = await axios.post(`/api/messages/${messageId}/unpin`);
+            if (data.success) {
+                setMessages(prev => prev.map(m => m._id === messageId ? { ...m, isPinned: false, pinnedBy: null, pinnedAt: null } : m));
+                setPinnedMessages(prev => {
+                    const next = {};
+                    for (const key of Object.keys(prev)) {
+                        next[key] = (prev[key] || []).filter(p => p._id !== messageId);
+                    }
+                    return next;
+                });
+                toast.success("Message unpinned");
+                return data;
+            }
+            toast.error(data.message || "Failed to unpin message");
+            return data;
+        } catch (error) {
+            toast.error(error.response?.data?.message || error.message);
+            return { success: false, message: error.response?.data?.message || error.message };
         }
     };
 
@@ -834,7 +911,9 @@ export const ChatProvider = ({ children }) => {
                     ? `/api/crews/${currentChat._id}/messages?limit=30`
                     : `/api/messages/${currentChat._id}?limit=30`;
                 try {
-                    const { data } = await axios.get(url);
+                    const lockToken = unlockedChatTokens[currentChat._id];
+                    const reqConfig = lockToken ? { headers: { 'x-chat-lock-token': lockToken } } : undefined;
+                    const { data } = await axios.get(url, reqConfig);
                     if (data.success && Array.isArray(data.messages)) {
                         setMessages(prev => {
                             const msgMap = new Map();
@@ -1143,10 +1222,26 @@ export const ChatProvider = ({ children }) => {
                 }
                 return next;
             });
+
+            setPinnedMessages((prev) => {
+                const next = { ...prev };
+                for (const key of Object.keys(next)) {
+                    next[key] = (next[key] || []).map(p => p._id === messageId ? { ...p, text, editedAt } : p);
+                }
+                return next;
+            });
         });
 
         socket.on("messageDeleted", ({ messageId, deleteType, crewId, senderId, receiverId, wasUnseen }) => {
             const chatId = crewId || (senderId === authUser?._id ? receiverId : senderId);
+
+            setPinnedMessages((prev) => {
+                const next = { ...prev };
+                for (const key of Object.keys(next)) {
+                    next[key] = (next[key] || []).filter(p => p._id !== messageId);
+                }
+                return next;
+            });
 
             if (deleteType === "for_me") {
                 setMessages((prev) => prev.filter(m => m._id !== messageId));
@@ -1154,7 +1249,7 @@ export const ChatProvider = ({ children }) => {
                 setMessages((prev) => prev.map(m => {
                     let updated = m;
                     if (m._id === messageId) {
-                        updated = { ...m, text: "This message was lost at sea", image: null, isDeletedForAll: true, mentions: [], isEveryoneMention: false };
+                        updated = { ...m, text: "This message was lost at sea", image: null, isDeletedForAll: true, isPinned: false, pinnedBy: null, pinnedAt: null, mentions: [], isEveryoneMention: false };
                     }
                     if (m.replyTo && (m.replyTo._id === messageId || m.replyTo === messageId)) {
                         updated = {
@@ -1262,6 +1357,30 @@ export const ChatProvider = ({ children }) => {
             setMessages(prev => prev.map(m => m._id === messageId ? { ...m, isStarred } : m));
         });
 
+        socket.on("messagePinUpdated", ({ messageId, isPinned, pinnedBy, pinnedAt, crewId, senderId, receiverId, pinnedMessage }) => {
+            const targetChatId = crewId || (senderId === authUser?._id ? receiverId : senderId);
+
+            setMessages(prev => prev.map(m => m._id === messageId ? { ...m, isPinned, pinnedBy, pinnedAt } : m));
+
+            if (targetChatId) {
+                setPinnedMessages(prev => {
+                    const existing = prev[targetChatId] || [];
+                    if (isPinned && pinnedMessage) {
+                        const filtered = existing.filter(p => p._id !== messageId);
+                        return {
+                            ...prev,
+                            [targetChatId]: [pinnedMessage, ...filtered].slice(0, 5)
+                        };
+                    } else {
+                        return {
+                            ...prev,
+                            [targetChatId]: existing.filter(p => p._id !== messageId)
+                        };
+                    }
+                });
+            }
+        });
+
         socket.on("disappearingUpdated", ({ chatId, crewId, disappearingSeconds }) => {
             const id = crewId || chatId;
             if (id) {
@@ -1324,6 +1443,7 @@ export const ChatProvider = ({ children }) => {
             socket.off("privacyUpdated");
             socket.off("userPrivacyChanged");
             socket.off("messageStarUpdated");
+            socket.off("messagePinUpdated");
             socket.off("disappearingUpdated");
             socket.off("statusPosted");
             socket.off("statusDeleted");
@@ -1561,14 +1681,148 @@ export const ChatProvider = ({ children }) => {
         }
     };
 
-    // Load blocked users, privacy settings, and status feed on login
+    // Fetch all per-chat settings (archive, pin, favourite, lock, mute, unread)
+    const fetchAllChatSettings = useCallback(async () => {
+        try {
+            const { data } = await axios.get('/api/messages/settings/chat');
+            if (data.success && data.settings) {
+                setChatSettingsMap(data.settings);
+            }
+            return data;
+        } catch (error) {
+            return { success: false, message: error.response?.data?.message || error.message };
+        }
+    }, [axios]);
+
+    // Update a per-chat action (archive, pin, favourite, mark_unread, mark_read, clear, lock, unlock_remove)
+    const updateChatAction = async (chatId, action, extra = {}) => {
+        try {
+            const { data } = await axios.put(`/api/messages/settings/chat/${chatId}`, { action, ...extra });
+            if (data.success && data.settings) {
+                setChatSettingsMap(prev => ({
+                    ...prev,
+                    [chatId]: data.settings
+                }));
+
+                if (action === 'mark_unread') {
+                    setUnseenMessages(prev => ({
+                        ...prev,
+                        [chatId]: Math.max(1, prev[chatId] || 0)
+                    }));
+                    toast.success("Marked as unread", { icon: "💬" });
+                } else if (action === 'mark_read') {
+                    setUnseenMessages(prev => ({
+                        ...prev,
+                        [chatId]: 0
+                    }));
+                } else if (action === 'archive') {
+                    if (selectedUserRef.current?._id === chatId) {
+                        setSelectedUser(null);
+                    }
+                    toast.success("Chat archived", { icon: "📥" });
+                } else if (action === 'unarchive') {
+                    toast.success("Chat unarchived", { icon: "📤" });
+                } else if (action === 'pin') {
+                    toast.success("Chat pinned to top", { icon: "📌" });
+                } else if (action === 'unpin') {
+                    toast.success("Chat unpinned");
+                } else if (action === 'favourite') {
+                    toast.success("Added to favourites", { icon: "❤️" });
+                } else if (action === 'unfavourite') {
+                    toast.success("Removed from favourites");
+                } else if (action === 'clear') {
+                    if (selectedUserRef.current?._id === chatId) {
+                        setMessages([]);
+                    }
+                    setLastMessages(prev => {
+                        const copy = { ...prev };
+                        delete copy[chatId];
+                        return copy;
+                    });
+                    setPinnedMessages(prev => ({ ...prev, [chatId]: [] }));
+                    toast.success("Chat cleared", { icon: "🧹" });
+                } else if (action === 'lock') {
+                    setUnlockedChatTokens(prev => {
+                        const copy = { ...prev };
+                        delete copy[chatId];
+                        return copy;
+                    });
+                    if (selectedUserRef.current?._id === chatId) {
+                        setSelectedUser(null);
+                    }
+                    toast.success("Chat locked", { icon: "🔒" });
+                } else if (action === 'unlock_remove') {
+                    toast.success("Chat lock removed", { icon: "🔓" });
+                }
+                return data;
+            }
+            toast.error(data.message || "Failed to update chat");
+            return data;
+        } catch (error) {
+            const msg = error.response?.data?.message || error.message;
+            toast.error(msg);
+            return { success: false, message: msg };
+        }
+    };
+
+    // Update mute setting for a chat ("8 hours" | "1 week" | "always" | "unmute")
+    const updateMuteChat = async (chatId, option) => {
+        try {
+            const { data } = await axios.put(`/api/messages/settings/mute/${chatId}`, { option });
+            if (data.success) {
+                setChatSettingsMap(prev => ({
+                    ...prev,
+                    [chatId]: {
+                        ...(prev[chatId] || { chatId }),
+                        mutedUntil: data.mutedUntil,
+                        isMuted: Boolean(data.isMuted)
+                    }
+                }));
+                toast.success(data.message || (data.isMuted ? "Notifications muted" : "Notifications unmuted"), {
+                    icon: data.isMuted ? "🔇" : "🔔"
+                });
+                return data;
+            }
+            toast.error(data.message || "Failed to update mute setting");
+            return data;
+        } catch (error) {
+            const msg = error.response?.data?.message || error.message;
+            toast.error(msg);
+            return { success: false, message: msg };
+        }
+    };
+
+    // Verify 4-digit PIN for a locked chat
+    const verifyChatPin = async (chatId, pin) => {
+        try {
+            const { data } = await axios.post(`/api/messages/settings/chat/${chatId}/verify-pin`, { pin });
+            if (data.success && data.unlockToken) {
+                setUnlockedChatTokens(prev => ({
+                    ...prev,
+                    [chatId]: data.unlockToken
+                }));
+                return data;
+            }
+            toast.error(data.message || "Incorrect PIN");
+            return data;
+        } catch (error) {
+            const msg = error.response?.data?.message || error.message;
+            toast.error(msg);
+            return { success: false, message: msg };
+        }
+    };
+
+    // Load blocked users, privacy settings, chat settings, and status feed on login
     useEffect(() => {
         if (authUser?._id) {
             fetchBlockedUsers();
             fetchPrivacySettings();
+            fetchAllChatSettings();
             fetchStatusFeed();
         } else {
             setBlockedUsers([]);
+            setChatSettingsMap({});
+            setUnlockedChatTokens({});
             setStatusFeed({ myStatuses: [], users: [] });
         }
     }, [authUser]);
@@ -1614,6 +1868,19 @@ export const ChatProvider = ({ children }) => {
                 getCrews();
 
                 return prev.filter(m => !expiredIds.has(m._id));
+            });
+
+            // Expire pinned messages
+            setPinnedMessages(prev => {
+                let changed = false;
+                const next = {};
+                for (const key of Object.keys(prev)) {
+                    const list = prev[key] || [];
+                    const filtered = list.filter(m => !m.expiresAt || new Date(m.expiresAt).getTime() > effectiveNow);
+                    if (filtered.length !== list.length) changed = true;
+                    next[key] = filtered;
+                }
+                return changed ? next : prev;
             });
 
             // Expire status stories immediately without refresh
@@ -1757,6 +2024,29 @@ export const ChatProvider = ({ children }) => {
         }
     };
 
+    const markAllAsRead = async () => {
+        try {
+            const { data } = await axios.post('/api/messages/mark-all-read');
+            if (data.success) {
+                setUnseenMessages({});
+                setUnreadMentions({});
+                setChatSettingsMap(prev => {
+                    const next = {};
+                    Object.keys(prev).forEach(k => {
+                        next[k] = { ...prev[k], markedUnread: false };
+                    });
+                    return next;
+                });
+                toast.success('All chats marked as read', { icon: '✓' });
+                return true;
+            }
+            return false;
+        } catch (err) {
+            toast.error(err.response?.data?.message || 'Failed to mark all as read');
+            return false;
+        }
+    };
+
     const navigateToChatAndMessage = async (chatId, messageId = null, chatType = null) => {
         if (!chatId) return;
         let target = null;
@@ -1833,6 +2123,9 @@ export const ChatProvider = ({ children }) => {
         targetJumpMessageId, setTargetJumpMessageId,
         searchInChat, searchGlobal,
         starMessage, unstarMessage, getStarredMessages,
+        pinnedMessages, getPinnedMessages, pinMessage, unpinMessage,
+        chatSettingsMap, unlockedChatTokens, fetchAllChatSettings, updateChatAction, updateMuteChat, verifyChatPin,
+        markAllAsRead,
         disappearingSettings, getDisappearingSetting, updateDisappearingSetting,
         statusFeed, isStatusLoading, fetchStatusFeed, fetchUserStatuses,
         createStatus, recordStatusView, getStatusViewers, deleteStatus, replyToStatus,

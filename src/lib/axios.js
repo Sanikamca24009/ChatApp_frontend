@@ -101,12 +101,20 @@ api.interceptors.response.use(
     }
 );
 
-// Also attach the same interceptor to default axios to guard any ad-hoc axios calls
+// Helper to check if a request targets our own backend (so we never leak auth tokens to third-party URLs)
+const isBackendRequest = (url = '') => {
+    if (!url || !/^https?:\/\//i.test(url)) return true;
+    return Boolean(backendUrl && url.startsWith(backendUrl));
+};
+
+// Also attach the same interceptor to default axios to guard any ad-hoc backend axios calls
 axios.interceptors.request.use(
     (config) => {
-        const token = localStorage.getItem('token');
-        if (token && !config.headers['token']) {
-            config.headers['token'] = token;
+        if (isBackendRequest(config.url)) {
+            const token = localStorage.getItem('token');
+            if (token && !config.headers['token']) {
+                config.headers['token'] = token;
+            }
         }
         return config;
     },

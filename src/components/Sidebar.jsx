@@ -112,7 +112,9 @@ const Sidebar = () => {
     unreadMentions, setUnreadMentions,
     blockedUsers, blockUser, unblockUser,
     searchGlobal, setTargetJumpMessageId,
-    statusFeed
+    statusFeed,
+    chatSettingsMap, unlockedChatTokens, updateChatAction, updateMuteChat, verifyChatPin,
+    markAllAsRead
   } = useContext(ChatContext);
 
   const { logout, onlineUsers, authUser, axios } = useContext(AuthContext);
@@ -134,6 +136,21 @@ const Sidebar = () => {
   const [showViewedUpdates, setShowViewedUpdates] = useState(true);
   const [confirmBlockUser, setConfirmBlockUser] = useState(null);
   const [chatContextMenu, setChatContextMenu] = useState(null); // { user, x, y }
+  const [showMuteSubmenu, setShowMuteSubmenu] = useState(false);
+  const [chatFilter, setChatFilter] = useState('all'); // 'all' | 'unread' | 'favourites'
+  const [showArchived, setShowArchived] = useState(false);
+  const [pinModalState, setPinModalState] = useState(null); // { chat, mode: 'lock' | 'unlock_open' | 'unlock_remove' }
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+  const [isPinSubmitting, setIsPinSubmitting] = useState(false);
+  const [confirmClearChat, setConfirmClearChat] = useState(null);
+  const [isSelectingChats, setIsSelectingChats] = useState(false);
+  const [selectedChatIds, setSelectedChatIds] = useState([]);
+  const [appLockPin, setAppLockPin] = useState('');
+  const [isAppLocked, setIsAppLocked] = useState(false);
+  const [appLockModalMode, setAppLockModalMode] = useState(null); // 'setup' | 'manage' | 'disable'
+  const [appLockInput, setAppLockInput] = useState('');
+  const [appLockError, setAppLockError] = useState('');
   const [globalSearchMessages, setGlobalSearchMessages] = useState([]);
   const [isGlobalSearching, setIsGlobalSearching] = useState(false);
   const [globalSearchError, setGlobalSearchError] = useState(null);
@@ -298,34 +315,124 @@ const Sidebar = () => {
     }
   };
 
-  const sortedUsers = [...users].sort((a, b) => {
-    const timeA = new Date(lastMessages[a._id]?.createdAt || a.updatedAt || 0).getTime();
-    const timeB = new Date(lastMessages[b._id]?.createdAt || b.updatedAt || 0).getTime();
-    return timeB - timeA;
-  });
+  const sortByPinAndTime = (list) => {
+    return [...list].sort((a, b) => {
+      const sA = chatSettingsMap?.[a._id];
+      const sB = chatSettingsMap?.[b._id];
+      const pinA = Boolean(sA?.isPinned);
+      const pinB = Boolean(sB?.isPinned);
+      if (pinA !== pinB) return pinA ? -1 : 1;
+      if (pinA && pinB) {
+        const pTimeA = new Date(sA?.pinnedAt || 0).getTime();
+        const pTimeB = new Date(sB?.pinnedAt || 0).getTime();
+        if (pTimeA !== pTimeB) return pTimeB - pTimeA;
+      }
+      const timeA = new Date(lastMessages[a._id]?.createdAt || a.updatedAt || a.createdAt || 0).getTime();
+      const timeB = new Date(lastMessages[b._id]?.createdAt || b.updatedAt || b.createdAt || 0).getTime();
+      return timeB - timeA;
+    });
+  };
 
-  const filteredUsers = input
+  const applyChatFilter = (list) => {
+    return list.filter(item => {
+      const s = chatSettingsMap?.[item._id];
+      if (chatFilter === 'unread') {
+        return (unseenMessages[item._id] > 0) || Boolean(s?.markedUnread);
+      }
+      if (chatFilter === 'favourites') {
+        return Boolean(s?.isFavourite);
+      }
+      return true;
+    });
+  };
+
+  const sortedUsers = sortByPinAndTime(users);
+  const searchFilteredUsers = input
     ? sortedUsers.filter(u => u.fullName.toLowerCase().includes(input.toLowerCase()))
     : sortedUsers;
+  const archivedUsers = searchFilteredUsers.filter(u => Boolean(chatSettingsMap?.[u._id]?.isArchived));
+  const filteredUsers = applyChatFilter(
+    searchFilteredUsers.filter(u => !chatSettingsMap?.[u._id]?.isArchived)
+  );
 
-  const sortedCrews = [...(crews || [])].sort((a, b) => {
-    const timeA = new Date(lastMessages[a._id]?.createdAt || a.updatedAt || a.createdAt || 0).getTime();
-    const timeB = new Date(lastMessages[b._id]?.createdAt || b.updatedAt || b.createdAt || 0).getTime();
-    return timeB - timeA;
-  });
-
-  const filteredCrews = input
+  const sortedCrews = sortByPinAndTime(crews || []);
+  const searchFilteredCrews = input
     ? sortedCrews.filter(c => c.fullName.toLowerCase().includes(input.toLowerCase()))
     : sortedCrews;
+  const archivedCrews = searchFilteredCrews.filter(c => Boolean(chatSettingsMap?.[c._id]?.isArchived));
+  const filteredCrews = applyChatFilter(
+    searchFilteredCrews.filter(c => !chatSettingsMap?.[c._id]?.isArchived)
+  );
 
   useEffect(() => {
     getUsers();
   }, [onlineUsers]);
 
-  const handleSelectUser = (item) => {
+  const openChatAfterChecks = (item) => {
     setSelectedUser(item);
     setUnseenMessages(prev => ({ ...prev, [item._id]: 0 }));
     if (setUnreadMentions) setUnreadMentions(prev => ({ ...prev, [item._id]: 0 }));
+    if (chatSettingsMap?.[item._id]?.markedUnread) {
+      updateChatAction(item._id, 'mark_read');
+    }
+  };
+
+  const appLockPinKey = authUser?._id ? `gl_app_lock_pin_${authUser._id}` : null;
+  const appLockLockedKey = authUser?._id ? `gl_app_locked_${authUser._id}` : null;
+
+  useEffect(() => {
+    if (!appLockPinKey || typeof window === 'undefined') return;
+    const savedPin = localStorage.getItem(appLockPinKey) || '';
+    const savedLocked = localStorage.getItem(appLockLockedKey) === 'true';
+    setAppLockPin(savedPin);
+    setIsAppLocked(Boolean(savedPin && savedLocked));
+  }, [appLockPinKey, appLockLockedKey]);
+
+  const toggleSelectChatId = (chatId) => {
+    setSelectedChatIds(prev =>
+      prev.includes(chatId) ? prev.filter(id => id !== chatId) : [...prev, chatId]
+    );
+  };
+
+  const handleBulkChatAction = async (action) => {
+    if (selectedChatIds.length === 0) return;
+    const targets = [...selectedChatIds];
+    setSelectedChatIds([]);
+    setIsSelectingChats(false);
+    for (const chatId of targets) {
+      await updateChatAction(chatId, action);
+    }
+    if (action === 'mark_read') {
+      setUnseenMessages(prev => {
+        const next = { ...prev };
+        targets.forEach(id => { next[id] = 0; });
+        return next;
+      });
+      if (setUnreadMentions) {
+        setUnreadMentions(prev => {
+          const next = { ...prev };
+          targets.forEach(id => { next[id] = 0; });
+          return next;
+        });
+      }
+      toast.success(`Marked ${targets.length} chat${targets.length > 1 ? 's' : ''} as read`);
+    }
+  };
+
+  const handleSelectUser = (item) => {
+    if (isSelectingChats) {
+      toggleSelectChatId(item._id);
+      return;
+    }
+    const isLocked = Boolean(chatSettingsMap?.[item._id]?.isLocked);
+    const hasSessionToken = Boolean(unlockedChatTokens?.[item._id]);
+    if (isLocked && !hasSessionToken) {
+      setPinInput('');
+      setPinError('');
+      setPinModalState({ chat: item, mode: 'unlock_open' });
+      return;
+    }
+    openChatAfterChecks(item);
   };
 
   const handleOpenCreateCrew = () => {
@@ -412,8 +519,8 @@ const Sidebar = () => {
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
           <BrandLogo />
 
-          {/* User profile dropdown button */}
-          <div style={{ position: 'relative' }} ref={menuRef}>
+          {/* User profile & 3-dot dropdown trigger */}
+          <div style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: '6px' }} ref={menuRef}>
             <button
               id="profile-menu-btn"
               type="button"
@@ -501,13 +608,104 @@ const Sidebar = () => {
               </div>
             </button>
 
-            {/* Profile Dropdown Menu */}
+            <button
+              id="sidebar-more-menu-btn"
+              type="button"
+              onClick={() => setMenuOpen(v => !v)}
+              title="Menu"
+              aria-haspopup="true"
+              aria-expanded={menuOpen}
+              aria-label="More options"
+              style={{
+                width: '30px',
+                height: '30px',
+                borderRadius: '50%',
+                border: menuOpen ? '1.5px solid #D4A72C' : '1px solid rgba(212,167,44,0.35)',
+                background: menuOpen ? 'rgba(212,167,44,0.2)' : 'rgba(10,30,53,0.7)',
+                color: '#F2D477',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                cursor: 'pointer',
+                fontSize: '1.1rem',
+                lineHeight: 1,
+                flexShrink: 0,
+              }}
+            >
+              ⋮
+            </button>
+
+            {/* Profile & Chats Dropdown Menu */}
             {menuOpen && (
               <div
                 className="gl-dropdown"
-                style={{ position: 'absolute', top: 'calc(100% + 6px)', right: 0, minWidth: '160px', zIndex: 50 }}
+                style={{ position: 'absolute', top: 'calc(100% + 6px)', right: 0, minWidth: '195px', zIndex: 50 }}
                 role="menu"
               >
+                <button
+                  id="sidebar-new-group-btn"
+                  type="button"
+                  className="gl-dropdown-item"
+                  role="menuitem"
+                  onClick={() => { setMenuOpen(false); handleOpenCreateCrew(); }}
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
+                >
+                  👥 New group
+                </button>
+                <button
+                  id="sidebar-starred-messages-btn"
+                  type="button"
+                  className="gl-dropdown-item"
+                  role="menuitem"
+                  onClick={() => { setMenuOpen(false); setShowStarredModal(true); }}
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
+                >
+                  ★ Starred messages
+                </button>
+                <button
+                  id="sidebar-select-chats-btn"
+                  type="button"
+                  className="gl-dropdown-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setIsSelectingChats(prev => !prev);
+                    setSelectedChatIds([]);
+                  }}
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
+                >
+                  ☑️ Select chats
+                </button>
+                <button
+                  id="sidebar-mark-all-read-btn"
+                  type="button"
+                  className="gl-dropdown-item"
+                  role="menuitem"
+                  onClick={async () => {
+                    setMenuOpen(false);
+                    await markAllAsRead();
+                  }}
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
+                >
+                  💬 Mark all as read
+                </button>
+                <div className="gl-divider" />
+                <button
+                  id="sidebar-app-lock-btn"
+                  type="button"
+                  className="gl-dropdown-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setAppLockInput('');
+                    setAppLockError('');
+                    setAppLockModalMode(appLockPin ? 'manage' : 'setup');
+                  }}
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
+                >
+                  <span>🔒 App lock</span>
+                  {appLockPin && <span style={{ fontSize: '0.68rem', color: '#2ecc71', fontWeight: 700 }}>ON</span>}
+                </button>
                 <button
                   type="button"
                   className="gl-dropdown-item"
@@ -518,16 +716,6 @@ const Sidebar = () => {
                   ✦ Edit Profile
                 </button>
                 <button
-                  id="sidebar-starred-messages-btn"
-                  type="button"
-                  className="gl-dropdown-item"
-                  role="menuitem"
-                  onClick={() => { setMenuOpen(false); setShowStarredModal(true); }}
-                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
-                >
-                  ★ Starred Messages
-                </button>
-                <button
                   id="sidebar-privacy-settings-btn"
                   type="button"
                   className="gl-dropdown-item"
@@ -535,7 +723,7 @@ const Sidebar = () => {
                   onClick={() => { setMenuOpen(false); setShowPrivacySettings(true); }}
                   style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
                 >
-                  🛡️ Privacy & Blocked
+                  🛡️ Privacy &amp; Blocked
                 </button>
                 <div className="gl-divider" />
                 <button
@@ -545,7 +733,7 @@ const Sidebar = () => {
                   onClick={handleLogout}
                   style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer' }}
                 >
-                  ⚓ Logout
+                  ↪️ Log out
                 </button>
               </div>
             )}
@@ -1083,24 +1271,6 @@ const Sidebar = () => {
                           boxShadow: '0 0 10px rgba(242, 212, 119, 0.55)',
                         }}
                       />
-                      {item.activeCount > 1 && (
-                        <span
-                          style={{
-                            position: 'absolute',
-                            top: '-2px',
-                            right: '-2px',
-                            backgroundColor: '#D4A72C',
-                            color: '#061426',
-                            fontSize: '0.58rem',
-                            fontWeight: 800,
-                            borderRadius: '8px',
-                            padding: '1px 4px',
-                            border: '1.5px solid #061426',
-                          }}
-                        >
-                          {item.activeCount}
-                        </span>
-                      )}
                     </div>
                     <span
                       style={{
@@ -1156,24 +1326,6 @@ const Sidebar = () => {
                           border: '2px solid #5A6D80',
                         }}
                       />
-                      {item.activeCount > 1 && (
-                        <span
-                          style={{
-                            position: 'absolute',
-                            top: '-2px',
-                            right: '-2px',
-                            backgroundColor: '#5A6D80',
-                            color: '#FFF',
-                            fontSize: '0.58rem',
-                            fontWeight: 700,
-                            borderRadius: '8px',
-                            padding: '1px 4px',
-                            border: '1.5px solid #061426',
-                          }}
-                        >
-                          {item.activeCount}
-                        </span>
-                      )}
                     </div>
                     <span
                       style={{
@@ -1222,8 +1374,181 @@ const Sidebar = () => {
         </button>
       </div>
 
+      {/* ── Quick Filter Pills: All / Unread / Favourites ── */}
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '6px 12px',
+        borderBottom: '1px solid rgba(212,167,44,0.14)',
+        background: 'rgba(6, 17, 31, 0.25)',
+      }}>
+        {[
+          { id: 'all', label: 'All' },
+          { id: 'unread', label: 'Unread' },
+          { id: 'favourites', label: '❤️ Favourites' },
+        ].map((pill) => {
+          const isActive = chatFilter === pill.id;
+          return (
+            <button
+              key={pill.id}
+              type="button"
+              onClick={() => setChatFilter(pill.id)}
+              style={{
+                padding: '3px 10px',
+                borderRadius: '14px',
+                border: isActive ? '1px solid #D4A72C' : '1px solid rgba(212,167,44,0.22)',
+                background: isActive ? 'rgba(212,167,44,0.22)' : 'rgba(10, 30, 53, 0.5)',
+                color: isActive ? '#F5D37B' : '#A9A79F',
+                fontSize: '0.7rem',
+                fontWeight: isActive ? 700 : 500,
+                cursor: 'pointer',
+                transition: 'all 0.15s ease',
+              }}
+            >
+              {pill.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* ── Select Chats Bulk Action Bar ── */}
+      {isSelectingChats && (
+        <div style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '6px',
+          padding: '8px 12px',
+          background: 'linear-gradient(90deg, rgba(212,167,44,0.2), rgba(10,30,53,0.92))',
+          borderBottom: '1px solid rgba(212,167,44,0.35)',
+        }}>
+          <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#F2D477' }}>
+            {selectedChatIds.length} selected
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              disabled={selectedChatIds.length === 0}
+              onClick={() => handleBulkChatAction('archive')}
+              style={{
+                padding: '4px 8px', borderRadius: '6px', border: '1px solid rgba(212,167,44,0.35)',
+                background: 'rgba(6,20,38,0.8)', color: '#FFF7E6', fontSize: '0.68rem', fontWeight: 600,
+                cursor: selectedChatIds.length ? 'pointer' : 'not-allowed', opacity: selectedChatIds.length ? 1 : 0.5,
+              }}
+            >
+              📥 Archive
+            </button>
+            <button
+              type="button"
+              disabled={selectedChatIds.length === 0}
+              onClick={() => handleBulkChatAction('pin')}
+              style={{
+                padding: '4px 8px', borderRadius: '6px', border: '1px solid rgba(212,167,44,0.35)',
+                background: 'rgba(6,20,38,0.8)', color: '#FFF7E6', fontSize: '0.68rem', fontWeight: 600,
+                cursor: selectedChatIds.length ? 'pointer' : 'not-allowed', opacity: selectedChatIds.length ? 1 : 0.5,
+              }}
+            >
+              📌 Pin
+            </button>
+            <button
+              type="button"
+              disabled={selectedChatIds.length === 0}
+              onClick={() => handleBulkChatAction('mark_read')}
+              style={{
+                padding: '4px 8px', borderRadius: '6px', border: '1px solid rgba(212,167,44,0.35)',
+                background: 'rgba(6,20,38,0.8)', color: '#FFF7E6', fontSize: '0.68rem', fontWeight: 600,
+                cursor: selectedChatIds.length ? 'pointer' : 'not-allowed', opacity: selectedChatIds.length ? 1 : 0.5,
+              }}
+            >
+              ✓ Read
+            </button>
+            <button
+              type="button"
+              onClick={() => { setIsSelectingChats(false); setSelectedChatIds([]); }}
+              style={{
+                padding: '4px 8px', borderRadius: '6px', border: 'none',
+                background: 'rgba(199,43,50,0.25)', color: '#FFD6D6', fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer',
+              }}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ── Conversation List ── */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '10px 10px' }}>
+        {/* ── Archived Folder Toggle (if any archived in current tab) ── */}
+        {((activeTab === 'direct' ? archivedUsers : archivedCrews).length > 0) && (
+          <div style={{ marginBottom: '8px' }}>
+            <button
+              type="button"
+              onClick={() => setShowArchived(prev => !prev)}
+              style={{
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '8px 12px',
+                borderRadius: '10px',
+                background: 'rgba(10, 30, 53, 0.7)',
+                border: '1px solid rgba(212,167,44,0.25)',
+                color: '#F2D477',
+                fontSize: '0.78rem',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              <span>📥 Archived ({(activeTab === 'direct' ? archivedUsers : archivedCrews).length})</span>
+              <span style={{ fontSize: '0.72rem', color: '#D6BD86' }}>{showArchived ? '▲ Hide' : '▼ Show'}</span>
+            </button>
+
+            {showArchived && (
+              <div style={{ marginTop: '6px', paddingLeft: '6px', borderLeft: '2px solid rgba(212,167,44,0.35)' }}>
+                {(activeTab === 'direct' ? archivedUsers : archivedCrews).map((item) => {
+                  const isSelected = selectedUser?._id === item._id;
+                  const s = chatSettingsMap?.[item._id];
+                  const lastMsg = lastMessages[item._id];
+                  const unseen = unseenMessages[item._id];
+                  return (
+                    <div
+                      key={`arch-${item._id}`}
+                      className={`gl-conv-card ${isSelected ? 'active' : ''}`}
+                      onClick={() => handleSelectUser(item)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setShowMuteSubmenu(false);
+                        setChatContextMenu({ user: item, x: e.clientX, y: e.clientY });
+                      }}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={e => e.key === 'Enter' && handleSelectUser(item)}
+                      style={{ opacity: 0.88 }}
+                    >
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                          <p style={{ margin: 0, fontSize: '0.86rem', fontWeight: 700, color: '#FFF7E6', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {s?.isLocked && '🔒 '}{item.fullName}
+                          </p>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.7rem' }}>
+                            {s?.isMuted && <span title="Muted">🔇</span>}
+                            {s?.isFavourite && <span title="Favourite">❤️</span>}
+                            {unseen > 0 && <div className="unseen-badge">{unseen > 99 ? '99+' : unseen}</div>}
+                          </div>
+                        </div>
+                        <p style={{ margin: '2px 0 0', fontSize: '0.72rem', color: '#A9A79F', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {s?.isLocked ? 'Locked chat' : (lastMsg ? formatMessagePreview(lastMsg, authUser?._id, Boolean(item.isGroup)) : 'Archived chat')}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* ── CREWS / GROUPS TAB ── */}
         {activeTab === 'crews' && (
           <div>
@@ -1231,19 +1556,23 @@ const Sidebar = () => {
               <div style={{ textAlign: 'center', padding: '36px 12px' }}>
                 <div style={{ fontSize: '2rem', marginBottom: '8px' }}>🏴‍☠️</div>
                 <p className="font-cinzel" style={{ color: '#F2D477', fontSize: '0.82rem', margin: 0, fontWeight: 700 }}>
-                  NO CREWS ASSEMBLED YET
+                  {chatFilter === 'all' ? 'NO CREWS ASSEMBLED YET' : `NO ${chatFilter.toUpperCase()} CREWS`}
                 </p>
                 <p style={{ color: 'var(--text-muted)', fontSize: '0.74rem', margin: '4px 0 14px', fontStyle: 'italic' }}>
-                  Form a crew to chat with multiple pirates together!
+                  {chatFilter === 'all'
+                    ? 'Form a crew to chat with multiple pirates together!'
+                    : 'No crews match the selected filter.'}
                 </p>
-                <button
-                  type="button"
-                  className="gl-create-crew"
-                  onClick={handleOpenCreateCrew}
-                  style={{ maxWidth: '200px', margin: '0 auto', fontSize: '0.75rem', padding: '8px 14px' }}
-                >
-                  + ASSEMBLE CREW
-                </button>
+                {chatFilter === 'all' && (
+                  <button
+                    type="button"
+                    className="gl-create-crew"
+                    onClick={handleOpenCreateCrew}
+                    style={{ maxWidth: '200px', margin: '0 auto', fontSize: '0.75rem', padding: '8px 14px' }}
+                  >
+                    + ASSEMBLE CREW
+                  </button>
+                )}
               </div>
             ) : (
               filteredCrews.map((crew) => {
@@ -1251,27 +1580,54 @@ const Sidebar = () => {
                 const isCaptainOfCrew = crew.captain?._id === authUser?._id;
                 const lastMsg = lastMessages[crew._id];
                 const unseen = unseenMessages[crew._id];
+                const crewSettings = chatSettingsMap?.[crew._id];
                 const timeText = lastMsg?.createdAt ? formatChatTime(lastMsg.createdAt) : null;
                 const crewTyping = typingUsers[crew._id];
                 const isCrewTyping = Boolean(crewTyping && crewTyping.length > 0);
                 const isCrewRecording = Boolean(crewTyping && crewTyping.some(u => u.action === 'recording'));
-                const previewText = isCrewTyping
-                  ? (isCrewRecording ? "recording a voice message..." : "typing...")
-                  : (lastMsg
-                      ? formatMessagePreview(lastMsg, authUser?._id, true)
-                      : `👑 Captain: ${isCaptainOfCrew ? 'You' : (crew.captain?.fullName || 'Captain')} • ${crew.members?.length || 0} Pirates`);
+                const previewText = crewSettings?.isLocked
+                  ? "🔒 Locked chat"
+                  : isCrewTyping
+                    ? (isCrewRecording ? "recording a voice message..." : "typing...")
+                    : (lastMsg
+                        ? formatMessagePreview(lastMsg, authUser?._id, true)
+                        : `👑 Captain: ${isCaptainOfCrew ? 'You' : (crew.captain?.fullName || 'Captain')} • ${crew.members?.length || 0} Pirates`);
 
                 return (
                   <div
                     key={crew._id}
                     id={`crew-${crew._id}`}
                     className={`gl-conv-card gl-crew-card ${isSelected ? 'active' : ''}`}
+                    style={isSelectingChats && selectedChatIds.includes(crew._id) ? { background: 'rgba(212,167,44,0.16)', borderColor: 'rgba(212,167,44,0.6)' } : undefined}
                     onClick={() => handleSelectUser(crew)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setShowMuteSubmenu(false);
+                      setChatContextMenu({ user: { ...crew, isGroup: true }, x: e.clientX, y: e.clientY });
+                    }}
                     role="button"
                     tabIndex={0}
                     aria-label={`Crew ${crew.fullName}`}
                     onKeyDown={e => e.key === 'Enter' && handleSelectUser(crew)}
                   >
+                    {isSelectingChats && (
+                      <div style={{
+                        width: '18px',
+                        height: '18px',
+                        borderRadius: '4px',
+                        border: selectedChatIds.includes(crew._id) ? '2px solid #D4A72C' : '1.5px solid #8E9EAB',
+                        background: selectedChatIds.includes(crew._id) ? '#D4A72C' : 'transparent',
+                        color: '#061426',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '0.72rem',
+                        fontWeight: 800,
+                        flexShrink: 0,
+                      }}>
+                        {selectedChatIds.includes(crew._id) ? '✓' : ''}
+                      </div>
+                    )}
                     {/* Flag Emblem Badge */}
                     <div style={{
                       width: '40px',
@@ -1335,6 +1691,10 @@ const Sidebar = () => {
                           {previewText}
                         </p>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                          {crewSettings?.isPinned && <span title="Pinned chat" style={{ fontSize: '0.68rem' }}>📌</span>}
+                          {crewSettings?.isLocked && <span title="Locked chat" style={{ fontSize: '0.68rem' }}>🔒</span>}
+                          {crewSettings?.isMuted && <span title="Muted" style={{ fontSize: '0.68rem' }}>🔇</span>}
+                          {crewSettings?.isFavourite && <span title="Favourite" style={{ fontSize: '0.66rem' }}>❤️</span>}
                           {(unreadMentions?.[crew._id] > 0) && (
                             <div
                               className="gl-mention-badge"
@@ -1343,9 +1703,9 @@ const Sidebar = () => {
                               @
                             </div>
                           )}
-                          {unseen > 0 && (
+                          {(unseen > 0 || crewSettings?.markedUnread) && (
                             <div className="unseen-badge">
-                              {unseen > 99 ? '99+' : unseen}
+                              {unseen > 99 ? '99+' : (unseen || '')}
                             </div>
                           )}
                         </div>
@@ -1365,14 +1725,16 @@ const Sidebar = () => {
               <div style={{ textAlign: 'center', padding: '34px 14px' }}>
                 <div style={{ fontSize: '2.2rem', marginBottom: '8px' }}>🧭</div>
                 <p className="font-cinzel" style={{ color: '#F2D477', fontSize: '0.86rem', margin: 0, fontWeight: 700, letterSpacing: '0.08em' }}>
-                  {input ? 'NO MATCHING PIRATES' : 'NO MUTUAL CREWMATES YET'}
+                  {input ? 'NO MATCHING PIRATES' : (chatFilter !== 'all' ? `NO ${chatFilter.toUpperCase()} CHATS` : 'NO MUTUAL CREWMATES YET')}
                 </p>
                 <p style={{ color: '#A9A79F', fontSize: '0.75rem', margin: '8px 0 16px', lineHeight: 1.45, fontStyle: 'italic' }}>
                   {input
                     ? `No mutual pirates match "${input}".`
-                    : 'Pirates only appear here after you follow each other mutually! Explore the fleet registry to find & follow pirates.'}
+                    : (chatFilter !== 'all'
+                        ? 'No conversations match this filter.'
+                        : 'Pirates only appear here after you follow each other mutually! Explore the fleet registry to find & follow pirates.')}
                 </p>
-                {!input && (
+                {!input && chatFilter === 'all' && (
                   <button
                     type="button"
                     className="gl-find-pirates-btn"
@@ -1389,24 +1751,29 @@ const Sidebar = () => {
                 const isOnline = onlineUsers.includes(user._id);
                 const unseen = unseenMessages[user._id];
                 const lastMsg = lastMessages[user._id];
+                const userSettings = chatSettingsMap?.[user._id];
                 const timeText = lastMsg?.createdAt ? formatChatTime(lastMsg.createdAt) : null;
                 const userTyping = typingUsers[user._id];
                 const isUserTyping = Boolean(userTyping && userTyping.length > 0);
                 const isUserRecording = Boolean(userTyping && userTyping.some(u => u.action === 'recording'));
-                const previewText = isUserTyping
-                  ? (isUserRecording ? "recording a voice message..." : "typing...")
-                  : (lastMsg
-                      ? formatMessagePreview(lastMsg, authUser?._id, false)
-                      : (user.bio?.trim() || "No messages yet"));
+                const previewText = userSettings?.isLocked
+                  ? "🔒 Locked chat"
+                  : isUserTyping
+                    ? (isUserRecording ? "recording a voice message..." : "typing...")
+                    : (lastMsg
+                        ? formatMessagePreview(lastMsg, authUser?._id, false)
+                        : (user.bio?.trim() || "No messages yet"));
 
                 return (
                   <div
                     key={user._id || index}
                     id={`conv-${user._id}`}
                     className={`gl-conv-card ${isSelected ? 'active' : ''}`}
+                    style={isSelectingChats && selectedChatIds.includes(user._id) ? { background: 'rgba(212,167,44,0.16)', borderColor: 'rgba(212,167,44,0.6)' } : undefined}
                     onClick={() => handleSelectUser(user)}
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      setShowMuteSubmenu(false);
                       setChatContextMenu({ user, x: e.clientX, y: e.clientY });
                     }}
                     role="button"
@@ -1414,6 +1781,24 @@ const Sidebar = () => {
                     aria-label={`Chat with ${user.fullName}`}
                     onKeyDown={e => e.key === 'Enter' && handleSelectUser(user)}
                   >
+                    {isSelectingChats && (
+                      <div style={{
+                        width: '18px',
+                        height: '18px',
+                        borderRadius: '4px',
+                        border: selectedChatIds.includes(user._id) ? '2px solid #D4A72C' : '1.5px solid #8E9EAB',
+                        background: selectedChatIds.includes(user._id) ? '#D4A72C' : 'transparent',
+                        color: '#061426',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '0.72rem',
+                        fontWeight: 800,
+                        flexShrink: 0,
+                      }}>
+                        {selectedChatIds.includes(user._id) ? '✓' : ''}
+                      </div>
+                    )}
                     {/* Circular Avatar */}
                     <div style={{ position: 'relative', flexShrink: 0 }}>
                       <img
@@ -1475,11 +1860,17 @@ const Sidebar = () => {
                         }}>
                           {previewText}
                         </p>
-                        {unseen > 0 && (
-                          <div className="unseen-badge">
-                            {unseen > 99 ? '99+' : unseen}
-                          </div>
-                        )}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                          {userSettings?.isPinned && <span title="Pinned chat" style={{ fontSize: '0.68rem' }}>📌</span>}
+                          {userSettings?.isLocked && <span title="Locked chat" style={{ fontSize: '0.68rem' }}>🔒</span>}
+                          {userSettings?.isMuted && <span title="Muted" style={{ fontSize: '0.68rem' }}>🔇</span>}
+                          {userSettings?.isFavourite && <span title="Favourite" style={{ fontSize: '0.66rem' }}>❤️</span>}
+                          {(unseen > 0 || userSettings?.markedUnread) && (
+                            <div className="unseen-badge">
+                              {unseen > 99 ? '99+' : (unseen || '')}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -2023,64 +2414,649 @@ const Sidebar = () => {
         document.body
       )}
 
-      {/* ── Context Menu on Chat Card (Right-click or menu) ── */}
-      {chatContextMenu && createPortal(
-        <div
-          style={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            zIndex: 9999,
-          }}
-          onClick={() => setChatContextMenu(null)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setChatContextMenu(null);
-          }}
-        >
+      {/* ── Context Menu on Chat Card (Right-click) ── */}
+      {chatContextMenu && (() => {
+        const target = chatContextMenu.user;
+        const targetId = target?._id;
+        const s = chatSettingsMap?.[targetId] || {};
+        const isArchived = Boolean(s.isArchived);
+        const isLocked = Boolean(s.isLocked);
+        const isMuted = Boolean(s.isMuted);
+        const isPinned = Boolean(s.isPinned);
+        const isFavourite = Boolean(s.isFavourite);
+        const isUnread = (unseenMessages?.[targetId] > 0) || Boolean(s.markedUnread);
+        const isOpenChat = selectedUser?._id === targetId;
+        const isBlocked = !target?.isGroup && blockedUsers?.some(b => (b._id === targetId || b.blockedId === targetId));
+
+        return createPortal(
           <div
-            className="gl-dropdown"
             style={{
               position: 'fixed',
-              top: `${Math.min(chatContextMenu.y, window.innerHeight - 120)}px`,
-              left: `${Math.min(chatContextMenu.x, window.innerWidth - 180)}px`,
-              minWidth: '160px',
-              zIndex: 10000,
-              boxShadow: '0 8px 24px rgba(0,0,0,0.8), 0 0 10px rgba(212,167,44,0.3)',
+              inset: 0,
+              zIndex: 9999,
             }}
-            onClick={(e) => e.stopPropagation()}
+            onClick={() => {
+              setShowMuteSubmenu(false);
+              setChatContextMenu(null);
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setShowMuteSubmenu(false);
+              setChatContextMenu(null);
+            }}
           >
-            <div style={{ padding: '6px 12px 4px', fontSize: '0.7rem', color: '#D6BD86', borderBottom: '1px solid rgba(212,167,44,0.2)', fontWeight: 700 }}>
-              {chatContextMenu.user?.fullName}
-            </div>
-            {blockedUsers?.some(b => (b._id === chatContextMenu.user?._id || b.blockedId === chatContextMenu.user?._id)) ? (
+            <div
+              className="gl-dropdown"
+              style={{
+                position: 'fixed',
+                top: `${Math.max(8, Math.min(chatContextMenu.y, window.innerHeight - 380))}px`,
+                left: `${Math.max(8, Math.min(chatContextMenu.x, window.innerWidth - 220))}px`,
+                minWidth: '205px',
+                zIndex: 10000,
+                padding: '6px 0',
+                boxShadow: '0 10px 28px rgba(0,0,0,0.88), 0 0 12px rgba(212,167,44,0.32)',
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ padding: '6px 14px 6px', fontSize: '0.72rem', color: '#F2D477', borderBottom: '1px solid rgba(212,167,44,0.22)', fontWeight: 700, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '175px' }}>
+                  {target?.fullName}
+                </span>
+              </div>
+
+              {/* Archive / Unarchive Chat */}
               <button
                 type="button"
                 className="gl-dropdown-item"
                 onClick={() => {
-                  unblockUser(chatContextMenu.user._id);
+                  updateChatAction(targetId, isArchived ? 'unarchive' : 'archive');
                   setChatContextMenu(null);
                 }}
-                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', color: '#68D391' }}
+                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }}
               >
-                🔓 Unblock Pirate
+                <span>{isArchived ? '📤' : '📥'}</span>
+                <span>{isArchived ? 'Unarchive chat' : 'Archive chat'}</span>
               </button>
-            ) : (
+
+              {/* Lock / Unlock Chat */}
               <button
                 type="button"
-                className="gl-dropdown-item danger"
+                className="gl-dropdown-item"
                 onClick={() => {
-                  const target = chatContextMenu.user;
                   setChatContextMenu(null);
-                  setConfirmBlockUser(target);
+                  setPinInput('');
+                  setPinError('');
+                  setPinModalState({ chat: target, mode: isLocked ? 'unlock_remove' : 'lock' });
                 }}
-                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', color: '#E74C3C' }}
+                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }}
               >
-                🚫 Block Pirate
+                <span>{isLocked ? '🔓' : '🔒'}</span>
+                <span>{isLocked ? 'Unlock chat' : 'Lock chat'}</span>
               </button>
+
+              {/* Mute Notifications (Expandable Options) */}
+              <div style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  className="gl-dropdown-item"
+                  onClick={() => {
+                    if (isMuted) {
+                      updateMuteChat(targetId, 'unmute');
+                      setChatContextMenu(null);
+                    } else {
+                      setShowMuteSubmenu(prev => !prev);
+                    }
+                  }}
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}
+                >
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span>{isMuted ? '🔔' : '🔇'}</span>
+                    <span>{isMuted ? 'Unmute notifications' : 'Mute notifications'}</span>
+                  </span>
+                  {!isMuted && <span style={{ fontSize: '0.7rem', color: '#D4A72C' }}>{showMuteSubmenu ? '▾' : '▸'}</span>}
+                </button>
+
+                {showMuteSubmenu && !isMuted && (
+                  <div style={{ background: 'rgba(4, 12, 24, 0.95)', borderTop: '1px solid rgba(212,167,44,0.18)', borderBottom: '1px solid rgba(212,167,44,0.18)', padding: '2px 0' }}>
+                    {[
+                      { label: '8 hours', value: '8 hours' },
+                      { label: '1 week', value: '1 week' },
+                      { label: 'Always', value: 'always' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className="gl-dropdown-item"
+                        onClick={() => {
+                          updateMuteChat(targetId, opt.value);
+                          setShowMuteSubmenu(false);
+                          setChatContextMenu(null);
+                        }}
+                        style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', paddingLeft: '36px', fontSize: '0.78rem', color: '#FFF7E6' }}
+                      >
+                        • {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Pin / Unpin Chat */}
+              <button
+                type="button"
+                className="gl-dropdown-item"
+                onClick={() => {
+                  updateChatAction(targetId, isPinned ? 'unpin' : 'pin');
+                  setChatContextMenu(null);
+                }}
+                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }}
+              >
+                <span>📌</span>
+                <span>{isPinned ? 'Unpin chat' : 'Pin chat'}</span>
+              </button>
+
+              {/* Mark as unread / read */}
+              <button
+                type="button"
+                className="gl-dropdown-item"
+                onClick={() => {
+                  updateChatAction(targetId, isUnread ? 'mark_read' : 'mark_unread');
+                  setChatContextMenu(null);
+                }}
+                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }}
+              >
+                <span>{isUnread ? '✓' : '💬'}</span>
+                <span>{isUnread ? 'Mark as read' : 'Mark as unread'}</span>
+              </button>
+
+              {/* Add to / Remove from favourites */}
+              <button
+                type="button"
+                className="gl-dropdown-item"
+                onClick={() => {
+                  updateChatAction(targetId, isFavourite ? 'unfavourite' : 'favourite');
+                  setChatContextMenu(null);
+                }}
+                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }}
+              >
+                <span>{isFavourite ? '💔' : '❤️'}</span>
+                <span>{isFavourite ? 'Remove from favourites' : 'Add to favourites'}</span>
+              </button>
+
+              {/* Close Chat */}
+              {isOpenChat && (
+                <button
+                  type="button"
+                  className="gl-dropdown-item"
+                  onClick={() => {
+                    setSelectedUser(null);
+                    setChatContextMenu(null);
+                  }}
+                  style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }}
+                >
+                  <span>✖️</span>
+                  <span>Close chat</span>
+                </button>
+              )}
+
+              <div style={{ height: '1px', background: 'rgba(212,167,44,0.2)', margin: '4px 0' }} />
+
+              {/* Clear Chat */}
+              <button
+                type="button"
+                className="gl-dropdown-item"
+                onClick={() => {
+                  setChatContextMenu(null);
+                  setConfirmClearChat(target);
+                }}
+                style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px', color: '#F5B041' }}
+              >
+                <span>🧹</span>
+                <span>Clear chat</span>
+              </button>
+
+              {/* Block / Unblock Pirate (direct chats only) */}
+              {!target?.isGroup && (
+                isBlocked ? (
+                  <button
+                    type="button"
+                    className="gl-dropdown-item"
+                    onClick={() => {
+                      unblockUser(targetId);
+                      setChatContextMenu(null);
+                    }}
+                    style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', color: '#68D391', display: 'flex', alignItems: 'center', gap: '10px' }}
+                  >
+                    <span>🔓</span>
+                    <span>Unblock Pirate</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="gl-dropdown-item danger"
+                    onClick={() => {
+                      setChatContextMenu(null);
+                      setConfirmBlockUser(target);
+                    }}
+                    style={{ width: '100%', textAlign: 'left', background: 'none', border: 'none', cursor: 'pointer', color: '#E74C3C', display: 'flex', alignItems: 'center', gap: '10px' }}
+                  >
+                    <span>🚫</span>
+                    <span>Block Pirate</span>
+                  </button>
+                )
+              )}
+            </div>
+          </div>,
+          document.body
+        );
+      })()}
+
+      {/* ── Lock / Unlock Chat 4-Digit PIN Modal ── */}
+      {pinModalState && createPortal(
+        <div
+          className="gl-modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isPinSubmitting) setPinModalState(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="gl-modal-card" style={{ maxWidth: '360px' }}>
+            <div className="gl-modal-header">
+              <h3 className="gl-modal-title" style={{ fontSize: '1rem' }}>
+                {pinModalState.mode === 'lock'
+                  ? '🔒 LOCK CHAT'
+                  : pinModalState.mode === 'unlock_remove'
+                    ? '🔓 REMOVE CHAT LOCK'
+                    : '🔒 ENTER CHAT PIN'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => !isPinSubmitting && setPinModalState(null)}
+                style={{ background: 'none', border: 'none', color: '#D6BD86', fontSize: '1.1rem', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!/^\d{4}$/.test(pinInput.trim())) {
+                  setPinError('Enter a 4-digit numeric PIN');
+                  return;
+                }
+                setIsPinSubmitting(true);
+                setPinError('');
+                try {
+                  if (pinModalState.mode === 'lock') {
+                    const res = await updateChatAction(pinModalState.chat._id, 'lock', { pin: pinInput.trim() });
+                    if (res?.success) setPinModalState(null);
+                    else setPinError(res?.message || 'Failed to lock chat');
+                  } else if (pinModalState.mode === 'unlock_remove') {
+                    const res = await updateChatAction(pinModalState.chat._id, 'unlock_remove', { pin: pinInput.trim() });
+                    if (res?.success) setPinModalState(null);
+                    else setPinError(res?.message || 'Incorrect PIN');
+                  } else {
+                    const res = await verifyChatPin(pinModalState.chat._id, pinInput.trim());
+                    if (res?.success) {
+                      const target = pinModalState.chat;
+                      setPinModalState(null);
+                      openChatAfterChecks(target);
+                    } else {
+                      setPinError(res?.message || 'Incorrect PIN');
+                    }
+                  }
+                } finally {
+                  setIsPinSubmitting(false);
+                }
+              }}
+              style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '12px' }}
+            >
+              <p style={{ margin: 0, fontSize: '0.82rem', color: '#D6BD86', lineHeight: 1.4 }}>
+                {pinModalState.mode === 'lock'
+                  ? `Set a 4-digit PIN to lock "${pinModalState.chat?.fullName}".`
+                  : pinModalState.mode === 'unlock_remove'
+                    ? `Enter your 4-digit PIN to permanently unlock "${pinModalState.chat?.fullName}".`
+                    : `Enter your 4-digit PIN to open "${pinModalState.chat?.fullName}".`}
+              </p>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={4}
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                placeholder="••••"
+                autoFocus
+                className="gl-modal-input"
+                style={{ textAlign: 'center', fontSize: '1.3rem', letterSpacing: '0.45em', fontWeight: 700 }}
+              />
+              {pinError && (
+                <p style={{ margin: 0, fontSize: '0.76rem', color: '#FF6B6B', textAlign: 'center' }}>{pinError}</p>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' }}>
+                <button
+                  type="button"
+                  disabled={isPinSubmitting}
+                  onClick={() => setPinModalState(null)}
+                  style={{ padding: '8px 14px', borderRadius: '8px', border: '1px solid rgba(212,167,44,0.35)', background: 'transparent', color: '#D6BD86', cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isPinSubmitting || pinInput.length !== 4}
+                  style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#D4A72C', color: '#061426', fontWeight: 700, cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  {isPinSubmitting ? 'Checking...' : (pinModalState.mode === 'lock' ? 'Lock Chat' : 'Confirm')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── Clear Chat Confirmation Modal ── */}
+      {confirmClearChat && createPortal(
+        <div
+          className="gl-modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmClearChat(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="gl-modal-card" style={{ maxWidth: '380px' }}>
+            <div className="gl-modal-header">
+              <h3 className="gl-modal-title" style={{ fontSize: '1rem' }}>🧹 CLEAR CHAT</h3>
+              <button
+                type="button"
+                onClick={() => setConfirmClearChat(null)}
+                style={{ background: 'none', border: 'none', color: '#D6BD86', fontSize: '1.1rem', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+            <div style={{ padding: '16px 20px' }}>
+              <p style={{ margin: '0 0 16px', fontSize: '0.84rem', color: '#FFF7E6', lineHeight: 1.45 }}>
+                Clear all messages in <strong>{confirmClearChat?.fullName}</strong> for you? This cannot be undone, though the other participant keeps their copy.
+              </p>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearChat(null)}
+                  style={{ padding: '8px 14px', borderRadius: '8px', border: '1px solid rgba(212,167,44,0.35)', background: 'transparent', color: '#D6BD86', cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const target = confirmClearChat;
+                    setConfirmClearChat(null);
+                    await updateChatAction(target._id, 'clear');
+                  }}
+                  style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#E67E22', color: '#FFF', fontWeight: 700, cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  Clear Chat
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── App Lock Settings / PIN Setup Modal ── */}
+      {appLockModalMode && createPortal(
+        <div className="gl-modal-overlay" onClick={() => setAppLockModalMode(null)} style={{ zIndex: 9998 }}>
+          <div
+            className="gl-modal"
+            onClick={e => e.stopPropagation()}
+            style={{ maxWidth: '370px', width: '92%', padding: '20px' }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
+              <h3 className="font-cinzel" style={{ margin: 0, fontSize: '1rem', color: '#F2D477' }}>
+                🔒 {appLockModalMode === 'setup' ? 'Set App Lock PIN' : (appLockModalMode === 'disable' ? 'Disable App Lock' : 'App Lock')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setAppLockModalMode(null)}
+                style={{ background: 'none', border: 'none', color: '#8E9EAB', fontSize: '1.1rem', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+
+            {appLockModalMode === 'manage' ? (
+              <div>
+                <p style={{ fontSize: '0.82rem', color: '#D6BD86', marginBottom: '16px', lineHeight: 1.45 }}>
+                  App lock is enabled with a 4-digit PIN. You can lock QuickChat immediately or disable App lock.
+                </p>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (appLockLockedKey) localStorage.setItem(appLockLockedKey, 'true');
+                      setAppLockInput('');
+                      setAppLockError('');
+                      setIsAppLocked(true);
+                      setAppLockModalMode(null);
+                    }}
+                    style={{ padding: '10px 14px', borderRadius: '8px', border: 'none', background: '#D4A72C', color: '#061426', fontWeight: 700, cursor: 'pointer', fontSize: '0.84rem' }}
+                  >
+                    🔒 Lock App Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAppLockInput('');
+                      setAppLockError('');
+                      setAppLockModalMode('disable');
+                    }}
+                    style={{ padding: '10px 14px', borderRadius: '8px', border: '1px solid rgba(255,107,107,0.45)', background: 'rgba(199,43,50,0.2)', color: '#FFD6D6', fontWeight: 600, cursor: 'pointer', fontSize: '0.82rem' }}
+                  >
+                    Turn Off App Lock
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = appLockInput.trim();
+                  if (!/^\d{4}$/.test(clean)) {
+                    setAppLockError('Please enter a 4-digit numeric PIN');
+                    return;
+                  }
+                  if (appLockModalMode === 'setup') {
+                    if (appLockPinKey) localStorage.setItem(appLockPinKey, clean);
+                    if (appLockLockedKey) localStorage.setItem(appLockLockedKey, 'true');
+                    setAppLockPin(clean);
+                    setIsAppLocked(true);
+                    setAppLockModalMode(null);
+                    setAppLockInput('');
+                    toast.success('App lock enabled & locked 🔒');
+                  } else if (appLockModalMode === 'disable') {
+                    if (clean !== appLockPin) {
+                      setAppLockError('Incorrect App Lock PIN');
+                      return;
+                    }
+                    if (appLockPinKey) localStorage.removeItem(appLockPinKey);
+                    if (appLockLockedKey) localStorage.removeItem(appLockLockedKey);
+                    setAppLockPin('');
+                    setIsAppLocked(false);
+                    setAppLockModalMode(null);
+                    setAppLockInput('');
+                    toast.success('App lock disabled');
+                  }
+                }}
+              >
+                <p style={{ fontSize: '0.82rem', color: '#D6BD86', marginBottom: '12px', lineHeight: 1.45 }}>
+                  {appLockModalMode === 'setup'
+                    ? 'Enter a 4-digit PIN to protect QuickChat with App lock.'
+                    : 'Enter your current 4-digit PIN to disable App lock.'}
+                </p>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  autoFocus
+                  value={appLockInput}
+                  onChange={e => {
+                    setAppLockInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                    setAppLockError('');
+                  }}
+                  placeholder="••••"
+                  style={{
+                    width: '100%',
+                    padding: '10px 14px',
+                    borderRadius: '8px',
+                    background: 'rgba(6, 20, 38, 0.9)',
+                    border: '1.5px solid rgba(212,167,44,0.45)',
+                    color: '#FFF7E6',
+                    fontSize: '1.35rem',
+                    letterSpacing: '0.5em',
+                    textAlign: 'center',
+                    outline: 'none',
+                    marginBottom: '8px',
+                  }}
+                />
+                {appLockError && (
+                  <p style={{ color: '#FF6B6B', fontSize: '0.78rem', margin: '0 0 10px' }}>{appLockError}</p>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '10px' }}>
+                  <button
+                    type="button"
+                    onClick={() => setAppLockModalMode(null)}
+                    style={{ padding: '8px 14px', borderRadius: '8px', border: '1px solid rgba(255,255,255,0.2)', background: 'transparent', color: '#D6BD86', cursor: 'pointer', fontSize: '0.8rem' }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#D4A72C', color: '#061426', fontWeight: 700, cursor: 'pointer', fontSize: '0.8rem' }}
+                  >
+                    {appLockModalMode === 'setup' ? 'Enable & Lock' : 'Disable'}
+                  </button>
+                </div>
+              </form>
             )}
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── Full-Screen App Lock Overlay ── */}
+      {isAppLocked && appLockPin && createPortal(
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 99999,
+            background: 'radial-gradient(circle at top, #0D2644 0%, #050F1E 75%)',
+            backdropFilter: 'blur(18px)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '24px',
+          }}
+        >
+          <div
+            className="gl-modal"
+            style={{
+              maxWidth: '360px',
+              width: '100%',
+              padding: '28px 24px',
+              textAlign: 'center',
+              boxShadow: '0 24px 60px rgba(0,0,0,0.75)',
+            }}
+          >
+            <div style={{ fontSize: '2.5rem', marginBottom: '10px' }}>🔒</div>
+            <h2 className="font-cinzel" style={{ margin: '0 0 6px', fontSize: '1.2rem', color: '#F2D477' }}>
+              QuickChat Locked
+            </h2>
+            <p style={{ margin: '0 0 18px', fontSize: '0.82rem', color: '#D6BD86' }}>
+              Enter your 4-digit App Lock PIN to unlock your chats
+            </p>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (appLockInput.trim() === appLockPin) {
+                  if (appLockLockedKey) localStorage.setItem(appLockLockedKey, 'false');
+                  setIsAppLocked(false);
+                  setAppLockInput('');
+                  setAppLockError('');
+                } else {
+                  setAppLockError('Incorrect PIN. Please try again.');
+                }
+              }}
+            >
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={4}
+                autoFocus
+                value={appLockInput}
+                onChange={e => {
+                  setAppLockInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                  setAppLockError('');
+                }}
+                placeholder="••••"
+                style={{
+                  width: '100%',
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  background: 'rgba(6, 20, 38, 0.95)',
+                  border: '1.5px solid rgba(212,167,44,0.55)',
+                  color: '#FFF7E6',
+                  fontSize: '1.5rem',
+                  letterSpacing: '0.55em',
+                  textAlign: 'center',
+                  outline: 'none',
+                  marginBottom: '10px',
+                }}
+              />
+              {appLockError && (
+                <p style={{ color: '#FF6B6B', fontSize: '0.8rem', margin: '0 0 10px' }}>{appLockError}</p>
+              )}
+              <button
+                type="submit"
+                style={{
+                  width: '100%',
+                  padding: '11px',
+                  borderRadius: '10px',
+                  border: 'none',
+                  background: 'linear-gradient(135deg, #D4A72C, #F2D477)',
+                  color: '#061426',
+                  fontWeight: 800,
+                  fontSize: '0.88rem',
+                  cursor: 'pointer',
+                  marginBottom: '10px',
+                }}
+              >
+                Unlock
+              </button>
+            </form>
+            <button
+              type="button"
+              onClick={() => {
+                if (appLockLockedKey) localStorage.setItem(appLockLockedKey, 'false');
+                setIsAppLocked(false);
+                handleLogout();
+              }}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: '#A9A79F',
+                fontSize: '0.78rem',
+                cursor: 'pointer',
+                textDecoration: 'underline',
+              }}
+            >
+              Log out instead
+            </button>
           </div>
         </div>,
         document.body

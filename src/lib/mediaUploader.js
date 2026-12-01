@@ -1,6 +1,10 @@
 import axios from "axios";
 import imageCompression from "browser-image-compression";
 
+// Dedicated clean Axios instance for direct third-party uploads (Cloudinary).
+// Avoids global axios interceptors that attach the auth `token` header (which triggers Cloudinary CORS failure).
+const cloudinaryAxios = axios.create({ baseURL: "" });
+
 export const ALLOWED_DOC_EXTENSIONS = [
   "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "zip"
 ];
@@ -126,7 +130,7 @@ export async function uploadFileToCloudinary({
   const cloudinaryUrl = `https://api.cloudinary.com/v1_1/${cloudName}/${targetEndpointType}/upload`;
 
   // 4. Direct upload with progress tracking and abort signal
-  const uploadRes = await axios.post(cloudinaryUrl, formData, {
+  const uploadRes = await cloudinaryAxios.post(cloudinaryUrl, formData, {
     signal,
     onUploadProgress: (progressEvent) => {
       if (onProgress && progressEvent.total) {

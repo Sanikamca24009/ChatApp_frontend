@@ -1,7 +1,8 @@
 import React, { useContext, useEffect, useRef, useState, useMemo, useCallback, lazy, Suspense } from 'react';
+import { createPortal } from 'react-dom';
 import assets from '../assets/assets';
-import { formatMessageTime, formatPresence, formatCrewTyping, formatDateSeparator, isDifferentCalendarDay, formatFileSize, getDocumentIcon, getEmojiOnlyMeta, getEmojiAnimationClass } from '../lib/utils';
-import { ChatContext } from '../../context/ChatContext';
+import { formatMessageTime, formatPresence, formatCrewTyping, formatDateSeparator, isDifferentCalendarDay, formatFileSize, getDocumentIcon, getEmojiOnlyMeta, getEmojiAnimationClass, getPaperBubbleMeta } from '../lib/utils';
+import { ChatContext, PRESET_THEMES } from '../../context/ChatContext';
 import { AuthContext } from '../../context/AuthContext';
 import { CallContext } from '../../context/CallContext';
 import toast from 'react-hot-toast';
@@ -12,6 +13,8 @@ const MediaPreviewModal = lazy(() => import('./MediaPreviewModal').then(m => ({ 
 const MediaViewerModal = lazy(() => import('./MediaViewerModal').then(m => ({ default: m.MediaViewerModal })));
 const BlockConfirmModal = lazy(() => import('./BlockConfirmModal').then(m => ({ default: m.BlockConfirmModal })));
 const ReportModal = lazy(() => import('./ReportModal').then(m => ({ default: m.ReportModal })));
+const StarredMessagesModal = lazy(() => import('./StarredMessagesModal').then(m => ({ default: m.StarredMessagesModal })));
+const DisappearingMessagesModal = lazy(() => import('./DisappearingMessagesModal').then(m => ({ default: m.DisappearingMessagesModal })));
 import VoiceMessageBubble, { stopAllVoiceNotes } from './VoiceMessageBubble';
 import {
   isSecureRecordingContext,
@@ -184,12 +187,15 @@ const HelmControlButton = ({ id, label, onClick, children }) => (
 const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => {
   const {
     messages, setMessages, selectedUser, setSelectedUser, sendMessage, getMessages,
-    chatThemes, chatThemeFit, defaultChatTheme, typingUsers, sendTyping, stopTyping,
+    chatThemes, setChatTheme, chatThemeFit, defaultChatTheme, typingUsers, sendTyping, stopTyping,
     users, crews, setLastMessages, getUsers, getCrews, hasMoreMessages, setHasMoreMessages,
     isLoadingOlder, loadMessagesAround, unreadMentions, firstUnreadMention,
     blockedUsers, blockUser, unblockUser,
     searchInChat, targetJumpMessageId, setTargetJumpMessageId,
-    starMessage, unstarMessage, disappearingSettings, getDisappearingSetting,
+    starMessage, unstarMessage,
+    pinnedMessages, getPinnedMessages, pinMessage, unpinMessage,
+    chatSettingsMap, updateChatAction, updateMuteChat,
+    disappearingSettings, getDisappearingSetting,
     retrySendMessage, deleteFailedMessage
   } = useContext(ChatContext);
   const { authUser, onlineUsers, axios } = useContext(AuthContext);
@@ -213,6 +219,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
   const [highlightedMsgId, setHighlightedMsgId] = useState(null);
   const [activeMenuMsgId, setActiveMenuMsgId] = useState(null);
   const [menuPosition, setMenuPosition] = useState('below');
+  const [activePinIndex, setActivePinIndex] = useState(0);
   const [confirmBlockUser, setConfirmBlockUser] = useState(null);
   const [reportTarget, setReportTarget] = useState(null); // { targetUser, messageId }
   const touchTimerRef = useRef(null);
@@ -223,12 +230,29 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
     blockedUsers?.some(b => (b._id === selectedUser?._id || b.blockedId === selectedUser?._id))
   );
 
-  // Fetch disappearing settings for active conversation
+  // Fetch disappearing settings & pinned messages for active conversation
   useEffect(() => {
     if (selectedUser?._id && typeof getDisappearingSetting === 'function') {
       getDisappearingSetting(selectedUser._id);
     }
-  }, [selectedUser?._id, getDisappearingSetting]);
+    if (selectedUser?._id && typeof getPinnedMessages === 'function') {
+      getPinnedMessages(selectedUser._id);
+    }
+    setActivePinIndex(0);
+  }, [selectedUser?._id, getDisappearingSetting, getPinnedMessages]);
+
+  const currentPinnedMessages = selectedUser?._id ? (pinnedMessages?.[selectedUser._id] || []) : [];
+  const safePinIndex = currentPinnedMessages.length > 0 ? Math.min(activePinIndex, currentPinnedMessages.length - 1) : 0;
+  const activePinnedMsg = currentPinnedMessages[safePinIndex] || null;
+
+  const getPinnedSnippet = (pMsg) => {
+    if (!pMsg) return '';
+    if (pMsg.messageType === 'image') return pMsg.text ? `📷 ${pMsg.text}` : '📷 Photo';
+    if (pMsg.messageType === 'video') return pMsg.text ? `📹 ${pMsg.text}` : '📹 Video';
+    if (pMsg.messageType === 'audio') return '🎤 Voice message';
+    if (pMsg.messageType === 'document') return `📄 ${pMsg.fileName || 'Document'}`;
+    return pMsg.text || 'Message';
+  };
 
   const currentDisappearingSecs = selectedUser ? (disappearingSettings?.[selectedUser._id] || 0) : 0;
   const formatDisappearingTooltip = (secs) => {
@@ -249,6 +273,16 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
     }
   };
 
+  const handleTogglePin = async (msg) => {
+    if (!msg?._id) return;
+    if (msg.isPinned) {
+      await unpinMessage(msg._id);
+    } else {
+      await pinMessage(msg._id);
+      setActivePinIndex(0);
+    }
+  };
+
   // Mention Autocomplete State
   const [mentionQuery, setMentionQuery] = useState('');
   const [showMentionDropdown, setShowMentionDropdown] = useState(false);
@@ -261,9 +295,44 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
   const [messageInfoData, setMessageInfoData] = useState(null);
   const [isLoadingInfo, setIsLoadingInfo] = useState(false);
 
-  // Mobile Header Dropdown State
+  // Header Dropdown & Quick Action Modals State
   const [showHeaderMenu, setShowHeaderMenu] = useState(false);
+  const [showHeaderMuteSubmenu, setShowHeaderMuteSubmenu] = useState(false);
+  const [showStarredModal, setShowStarredModal] = useState(false);
+  const [showDisappearingModal, setShowDisappearingModal] = useState(false);
+  const [showThemeModal, setShowThemeModal] = useState(false);
+  const [themeSearch, setThemeSearch] = useState('');
+  const [headerPinModalMode, setHeaderPinModalMode] = useState(null); // 'lock' | 'unlock_remove' | null
+  const [headerPinInput, setHeaderPinInput] = useState('');
+  const [headerPinError, setHeaderPinError] = useState('');
+  const [isHeaderPinSubmitting, setIsHeaderPinSubmitting] = useState(false);
+  const [confirmClearChat, setConfirmClearChat] = useState(false);
   const headerMenuRef = useRef(null);
+
+  const handleExportChat = () => {
+    if (!selectedUser || !messages || messages.length === 0) {
+      toast('No messages to export yet', { icon: '📜' });
+      return;
+    }
+    const lines = messages.map((m) => {
+      const time = m.createdAt ? new Date(m.createdAt).toLocaleString() : '';
+      const sender = (m.senderId === authUser?._id || m.senderId?._id === authUser?._id)
+        ? (authUser?.fullName || 'You')
+        : (m.senderName || selectedUser.fullName || 'Pirate');
+      const body = m.text || (m.messageType ? `[${m.messageType}]` : '[media]');
+      return `[${time}] ${sender}: ${body}`;
+    });
+    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `strawchat-${(selectedUser.fullName || 'chat').replace(/[^a-z0-9_-]/gi, '_')}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    toast.success('Chat exported', { icon: '📥' });
+  };
 
   // Floating Scroll-To-Bottom State & Unread Counter
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -341,6 +410,8 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
   const recordingTimerRef = useRef(null);
   const recordingStartTimeRef = useRef(0);
   const cancelledRef = useRef(false);
+  const isRecordingRef = useRef(false);
+  const isSlideCancellingRef = useRef(false);
   const touchStartXRef = useRef(0);
 
   // Close attach menu on outside click
@@ -1461,6 +1532,9 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
   };
 
   const startRecording = async () => {
+    if (isRecordingRef.current || mediaRecorderRef.current?.state === 'recording') {
+      return;
+    }
     if (!isSecureRecordingContext()) {
       toast.error('Voice recording requires a secure context (HTTPS or localhost)');
       return;
@@ -1511,6 +1585,9 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
       const durationSec = (Date.now() - recordingStartTimeRef.current) / 1000;
 
       stopAllMediaTracks();
+      mediaRecorderRef.current = null;
+      isRecordingRef.current = false;
+      isSlideCancellingRef.current = false;
       setIsRecording(false);
       setRecordingSeconds(0);
       setIsSlideCancelling(false);
@@ -1536,6 +1613,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
     };
 
     recorder.start(100);
+    isRecordingRef.current = true;
     setIsRecording(true);
     setRecordingSeconds(0);
     recordingStartTimeRef.current = Date.now();
@@ -1562,6 +1640,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
       mediaRecorderRef.current.stop();
     } else {
       stopAllMediaTracks();
+      isRecordingRef.current = false;
       setIsRecording(false);
       stopTyping();
     }
@@ -1577,6 +1656,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
       mediaRecorderRef.current.stop();
     } else {
       stopAllMediaTracks();
+      isRecordingRef.current = false;
       setIsRecording(false);
       stopTyping();
     }
@@ -1584,25 +1664,25 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
   };
 
   const handleMicTouchStart = (e) => {
+    if (e.cancelable) e.preventDefault();
     touchStartXRef.current = e.touches[0].clientX;
+    isSlideCancellingRef.current = false;
     setIsSlideCancelling(false);
     startRecording();
   };
 
   const handleMicTouchMove = (e) => {
-    if (!isRecording) return;
+    if (!isRecordingRef.current) return;
     const currentX = e.touches[0].clientX;
     const deltaX = currentX - touchStartXRef.current;
-    if (deltaX < -50) {
-      setIsSlideCancelling(true);
-    } else {
-      setIsSlideCancelling(false);
-    }
+    const cancelling = deltaX < -50;
+    isSlideCancellingRef.current = cancelling;
+    setIsSlideCancelling(cancelling);
   };
 
-  const handleMicTouchEnd = (e) => {
-    if (!isRecording) return;
-    if (isSlideCancelling) {
+  const handleMicTouchEnd = () => {
+    if (!isRecordingRef.current) return;
+    if (isSlideCancellingRef.current) {
       cancelRecording();
     } else {
       stopRecording();
@@ -1610,7 +1690,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
   };
 
   const handleMicTouchCancel = () => {
-    if (isRecording) {
+    if (isRecordingRef.current) {
       cancelRecording();
     }
   };
@@ -1618,7 +1698,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
   // Reset reply preview, edit mode, delete modal, forward modal, emoji picker, and scroll state when switching chat
   useEffect(() => {
     stopAllVoiceNotes();
-    if (isRecording) {
+    if (isRecordingRef.current) {
       cancelRecording();
     } else {
       stopAllMediaTracks();
@@ -1645,7 +1725,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
   // Tab hidden / component unmount safety: never leave mic recording active
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.hidden && isRecording) {
+      if (document.hidden && isRecordingRef.current) {
         cancelRecording();
       }
     };
@@ -1656,7 +1736,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
       stopAllMediaTracks();
       stopAllVoiceNotes();
     };
-  }, [isRecording, stopAllMediaTracks]);
+  }, [stopAllMediaTracks]);
 
   // Scroll management: initial load scroll, smooth scroll on send / near bottom, and unread counter while scrolled up
   useEffect(() => {
@@ -1758,7 +1838,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
       }}
     >
       {/* ── Floating Header ── */}
-      <div className="gl-chat-header" style={{ position: 'relative', zIndex: 2 }}>
+      <div className="gl-chat-header" style={{ position: 'relative', zIndex: 35 }}>
         {/* Back button (mobile) */}
         <button
           id="chat-back-btn"
@@ -1777,8 +1857,13 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
         <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center' }}>
           <div
             className="gl-contact-plaque"
-            role="region"
+            role="button"
+            tabIndex={0}
+            onClick={() => onToggleRightSidebar && onToggleRightSidebar()}
+            onKeyDown={(e) => e.key === 'Enter' && onToggleRightSidebar && onToggleRightSidebar()}
+            title={selectedUser.isGroup ? 'View Crew Info' : 'View Contact Info'}
             aria-label={`Active chat: ${selectedUser.fullName}`}
+            style={{ cursor: 'pointer' }}
           >
             {/* Avatar Slot with Ornate Gold Ring */}
             <div className="gl-contact-avatar-slot">
@@ -1847,172 +1932,399 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
           </div>
         </div>
 
-        {/* Desktop & Tablet Pirate Ship Control-Panel Header Actions (>= 768px) */}
-        <div className="gl-helm-control-cluster" role="toolbar" aria-label="Chat header actions">
-          {/* Audio Call */}
-          <HelmControlButton
-            id="header-audio-call-btn"
-            label="Audio Call"
-            onClick={() => initiateCall(selectedUser, 'audio')}
-          >
-            {(goldGrad) => (
-              <path
-                d="M29.5 24.8v2.4a1.6 1.6 0 0 1-1.75 1.6 15.5 15.5 0 0 1-6.7-2.4 15.3 15.3 0 0 1-4.65-4.65 15.5 15.5 0 0 1-2.4-6.7A1.6 1.6 0 0 1 15.6 13.3h2.4a1.6 1.6 0 0 1 1.6 1.37c.1.75.28 1.48.55 2.18a1.6 1.6 0 0 1-.36 1.68l-1.02 1.02a12.4 12.4 0 0 0 4.75 4.75l1.02-1.02a1.6 1.6 0 0 1 1.68-.36c.7.27 1.43.45 2.18.55a1.6 1.6 0 0 1 1.3 1.6z"
-                fill={goldGrad}
-                stroke="#B8860B"
-                strokeWidth="0.5"
-                strokeLinejoin="round"
-              />
-            )}
-          </HelmControlButton>
+        {/* Right Header Actions & Shared 3-Dot Dropdown Wrapper */}
+        <div ref={headerMenuRef} style={{ position: 'relative', flexShrink: 0, display: 'flex', alignItems: 'center' }}>
+          {/* Desktop & Tablet Pirate Ship Control-Panel Header Actions (>= 768px) */}
+          <div className="gl-helm-control-cluster" role="toolbar" aria-label="Chat header actions">
+            {/* Audio Call */}
+            <HelmControlButton
+              id="header-audio-call-btn"
+              label="Audio Call"
+              onClick={() => initiateCall(selectedUser, 'audio')}
+            >
+              {(goldGrad) => (
+                <path
+                  d="M29.5 24.8v2.4a1.6 1.6 0 0 1-1.75 1.6 15.5 15.5 0 0 1-6.7-2.4 15.3 15.3 0 0 1-4.65-4.65 15.5 15.5 0 0 1-2.4-6.7A1.6 1.6 0 0 1 15.6 13.3h2.4a1.6 1.6 0 0 1 1.6 1.37c.1.75.28 1.48.55 2.18a1.6 1.6 0 0 1-.36 1.68l-1.02 1.02a12.4 12.4 0 0 0 4.75 4.75l1.02-1.02a1.6 1.6 0 0 1 1.68-.36c.7.27 1.43.45 2.18.55a1.6 1.6 0 0 1 1.3 1.6z"
+                  fill={goldGrad}
+                  stroke="#B8860B"
+                  strokeWidth="0.5"
+                  strokeLinejoin="round"
+                />
+              )}
+            </HelmControlButton>
 
-          {/* Video Call */}
-          <HelmControlButton
-            id="header-video-call-btn"
-            label="Video Call"
-            onClick={() => initiateCall(selectedUser, 'video')}
-          >
-            {(goldGrad) => (
-              <g>
-                <rect x="14" y="17.5" width="11" height="11" rx="2" fill={goldGrad} stroke="#B8860B" strokeWidth="0.5" />
-                <polygon points="26.5 20 32 16.5 32 29.5 26.5 26" fill={goldGrad} stroke="#B8860B" strokeWidth="0.5" />
-                <circle cx="19.5" cy="23" r="2.4" stroke="#081729" strokeWidth="0.9" fill="none" />
-                <circle cx="19.5" cy="23" r="0.9" fill="#FFF7CA" />
-              </g>
-            )}
-          </HelmControlButton>
+            {/* Video Call */}
+            <HelmControlButton
+              id="header-video-call-btn"
+              label="Video Call"
+              onClick={() => initiateCall(selectedUser, 'video')}
+            >
+              {(goldGrad) => (
+                <g>
+                  <rect x="14" y="17.5" width="11" height="11" rx="2" fill={goldGrad} stroke="#B8860B" strokeWidth="0.5" />
+                  <polygon points="26.5 20 32 16.5 32 29.5 26.5 26" fill={goldGrad} stroke="#B8860B" strokeWidth="0.5" />
+                  <circle cx="19.5" cy="23" r="2.4" stroke="#081729" strokeWidth="0.9" fill="none" />
+                  <circle cx="19.5" cy="23" r="0.9" fill="#FFF7CA" />
+                </g>
+              )}
+            </HelmControlButton>
 
-          {/* Desktop More Actions */}
-          <HelmControlButton
-            id="header-desktop-more-btn"
-            label="More Options"
-            onClick={() => setShowHeaderMenu(prev => !prev)}
-          >
-            {(goldGrad) => (
-              <g fill={goldGrad}>
-                <circle cx="23" cy="15" r="2.2" />
-                <circle cx="23" cy="23" r="2.2" />
-                <circle cx="23" cy="31" r="2.2" />
-              </g>
-            )}
-          </HelmControlButton>
-        </div>
+            {/* Desktop More Actions */}
+            <HelmControlButton
+              id="header-desktop-more-btn"
+              label="More Options"
+              onClick={() => {
+                setShowHeaderMuteSubmenu(false);
+                setShowHeaderMenu(prev => !prev);
+              }}
+            >
+              {(goldGrad) => (
+                <g fill={goldGrad}>
+                  <circle cx="23" cy="15" r="2.2" />
+                  <circle cx="23" cy="23" r="2.2" />
+                  <circle cx="23" cy="31" r="2.2" />
+                </g>
+              )}
+            </HelmControlButton>
+          </div>
 
-        {/* Mobile Compact Header Action Cluster (< 768px) */}
-        <div className="gl-header-mobile-cluster" ref={headerMenuRef}>
-          {/* Quick Voice Call */}
-          <button
-            type="button"
-            className="gl-header-mobile-btn"
-            onClick={() => initiateCall(selectedUser, 'audio')}
-            title="Audio Call"
-            aria-label="Audio Call"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#F2D477" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
-            </svg>
-          </button>
+          {/* Mobile Compact Header Action Cluster (< 768px) */}
+          <div className="gl-header-mobile-cluster">
+            {/* Quick Voice Call */}
+            <button
+              type="button"
+              className="gl-header-mobile-btn"
+              onClick={() => initiateCall(selectedUser, 'audio')}
+              title="Audio Call"
+              aria-label="Audio Call"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#F2D477" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M22 16.92v3a2 2 0 01-2.18 2 19.79 19.79 0 01-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+              </svg>
+            </button>
 
-          {/* 3-Dots Overflow Menu Trigger */}
-          <button
-            id="chat-header-more-btn"
-            type="button"
-            className="gl-header-mobile-btn"
-            onClick={() => setShowHeaderMenu(prev => !prev)}
-            aria-label="More actions"
-            title="More actions"
-            aria-expanded={showHeaderMenu}
-          >
-            <span style={{ fontSize: '1.25rem', lineHeight: 1, color: '#F2D477', fontWeight: 700 }}>⋮</span>
-          </button>
+            {/* 3-Dots Overflow Menu Trigger */}
+            <button
+              id="chat-header-more-btn"
+              type="button"
+              className="gl-header-mobile-btn"
+              onClick={() => {
+                setShowHeaderMuteSubmenu(false);
+                setShowHeaderMenu(prev => !prev);
+              }}
+              aria-label="More actions"
+              title="More actions"
+              aria-expanded={showHeaderMenu}
+            >
+              <span style={{ fontSize: '1.25rem', lineHeight: 1, color: '#F2D477', fontWeight: 700 }}>⋮</span>
+            </button>
+          </div>
 
-          {/* Overflow Dropdown Menu */}
-          {showHeaderMenu && (
-            <div className="gl-header-dropdown-menu" role="menu">
-              <button
-                type="button"
-                className="gl-header-dropdown-item"
-                onClick={() => {
-                  setShowHeaderMenu(false);
-                  initiateCall(selectedUser, 'video');
+          {/* Unified Overflow Dropdown Menu (Desktop & Mobile) */}
+          {showHeaderMenu && (() => {
+            const chatSettings = chatSettingsMap?.[selectedUser._id] || {};
+            const isLocked = Boolean(chatSettings.isLocked);
+            const isFavourite = Boolean(chatSettings.isFavourite);
+            const isMuted = Boolean(chatSettings.isMuted);
+            const isPinnedChat = Boolean(chatSettings.isPinned);
+
+            return (
+              <div
+                className="gl-header-dropdown-menu"
+                role="menu"
+                style={{
+                  minWidth: '225px',
+                  maxHeight: '78vh',
+                  overflowY: 'auto',
+                  padding: '6px',
+                  gap: '2px',
+                  zIndex: 120,
                 }}
               >
-                <span className="icon">📹</span>
-                <span>Video Call</span>
-              </button>
-              <button
-                type="button"
-                id="phone-menu-search-messages-btn"
-                className="gl-header-dropdown-item"
-                onClick={() => {
-                  setShowHeaderMenu(false);
-                  setIsSearchOpen(true);
-                  setTimeout(() => inChatSearchInputRef.current?.focus(), 60);
-                }}
-              >
-                <span className="icon">🔍</span>
-                <span>Search Messages</span>
-              </button>
-              <button
-                type="button"
-                className="gl-header-dropdown-item"
-                onClick={() => {
-                  setShowHeaderMenu(false);
-                  if (onToggleRightSidebar) onToggleRightSidebar();
-                }}
-              >
-                <span className="icon">📜</span>
-                <span>{selectedUser.isGroup ? 'Crew Info' : 'Contact Info'}</span>
-              </button>
-
-              {/* Block & Report actions for 1-to-1 chats */}
-              {!selectedUser.isGroup && (
-                <>
-                  <div style={{ height: '1px', background: 'rgba(212, 167, 44, 0.25)', margin: '4px 0' }} />
-                  {isBlockedByMe ? (
-                    <button
-                      type="button"
-                      id="header-unblock-pirate-btn"
-                      className="gl-header-dropdown-item"
-                      onClick={() => {
-                        setShowHeaderMenu(false);
-                        unblockUser(selectedUser._id);
-                      }}
-                    >
-                      <span className="icon">🔓</span>
-                      <span>Unblock Pirate</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      id="header-block-pirate-btn"
-                      className="gl-header-dropdown-item"
-                      onClick={() => {
-                        setShowHeaderMenu(false);
-                        setConfirmBlockUser(selectedUser);
-                      }}
-                      style={{ color: '#E74C3C' }}
-                    >
-                      <span className="icon">🚫</span>
-                      <span>Block Pirate</span>
-                    </button>
-                  )}
+                {/* Video Call (shown conveniently on mobile; also accessible from header on desktop) */}
+                {typeof window !== 'undefined' && window.innerWidth < 768 && (
                   <button
                     type="button"
-                    id="header-report-pirate-btn"
                     className="gl-header-dropdown-item"
+                    style={{ minHeight: '38px', padding: '7px 12px' }}
                     onClick={() => {
                       setShowHeaderMenu(false);
-                      setReportTarget({ targetUser: selectedUser, messageId: null });
+                      initiateCall(selectedUser, 'video');
                     }}
                   >
-                    <span className="icon">📜</span>
-                    <span>Report Pirate</span>
+                    <span className="icon">📹</span>
+                    <span>Video Call</span>
                   </button>
-                </>
-              )}
-            </div>
-          )}
+                )}
+
+                {/* Contact Info / Crew Info */}
+                <button
+                  type="button"
+                  id="header-menu-info-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    if (onToggleRightSidebar) onToggleRightSidebar();
+                  }}
+                >
+                  <span className="icon">ℹ️</span>
+                  <span>{selectedUser.isGroup ? 'Crew info' : 'Contact info'}</span>
+                </button>
+
+                {/* Search Messages */}
+                <button
+                  type="button"
+                  id="header-menu-search-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    setIsSearchOpen(true);
+                    setTimeout(() => inChatSearchInputRef.current?.focus(), 60);
+                  }}
+                >
+                  <span className="icon">🔍</span>
+                  <span>Search</span>
+                </button>
+
+                {/* Starred Messages */}
+                <button
+                  type="button"
+                  id="header-menu-starred-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    setShowStarredModal(true);
+                  }}
+                >
+                  <span className="icon">⭐</span>
+                  <span>Starred messages</span>
+                </button>
+
+                {/* Disappearing Messages */}
+                <button
+                  type="button"
+                  id="header-menu-disappearing-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    setShowDisappearingModal(true);
+                  }}
+                >
+                  <span className="icon">⏱️</span>
+                  <span>Disappearing messages</span>
+                </button>
+
+                {/* Lock / Unlock Chat */}
+                <button
+                  type="button"
+                  id="header-menu-lock-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    setHeaderPinInput('');
+                    setHeaderPinError('');
+                    setHeaderPinModalMode(isLocked ? 'unlock_remove' : 'lock');
+                  }}
+                >
+                  <span className="icon">{isLocked ? '🔓' : '🔒'}</span>
+                  <span>{isLocked ? 'Unlock chat' : 'Lock chat'}</span>
+                </button>
+
+                {/* Chat Theme */}
+                <button
+                  type="button"
+                  id="header-menu-theme-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    setThemeSearch('');
+                    setShowThemeModal(true);
+                  }}
+                >
+                  <span className="icon">🎨</span>
+                  <span>Chat theme</span>
+                </button>
+
+                {/* Pin / Unpin Chat */}
+                <button
+                  type="button"
+                  id="header-menu-pin-chat-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    updateChatAction(selectedUser._id, isPinnedChat ? 'unpin' : 'pin');
+                  }}
+                >
+                  <span className="icon">📌</span>
+                  <span>{isPinnedChat ? 'Unpin chat' : 'Pin chat'}</span>
+                </button>
+
+                {/* Add to / Remove from Favourites */}
+                <button
+                  type="button"
+                  id="header-menu-favourite-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    updateChatAction(selectedUser._id, isFavourite ? 'unfavourite' : 'favourite');
+                  }}
+                >
+                  <span className="icon">{isFavourite ? '💔' : '❤️'}</span>
+                  <span>{isFavourite ? 'Remove from favourites' : 'Add to favourites'}</span>
+                </button>
+
+                {/* Mute Notifications */}
+                <div>
+                  <button
+                    type="button"
+                    id="header-menu-mute-btn"
+                    className="gl-header-dropdown-item"
+                    style={{ minHeight: '38px', padding: '7px 12px', justifyContent: 'space-between' }}
+                    onClick={() => {
+                      if (isMuted) {
+                        setShowHeaderMenu(false);
+                        updateMuteChat(selectedUser._id, 'unmute');
+                      } else {
+                        setShowHeaderMuteSubmenu(prev => !prev);
+                      }
+                    }}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <span className="icon">{isMuted ? '🔔' : '🔇'}</span>
+                      <span>{isMuted ? 'Unmute notifications' : 'Mute notifications'}</span>
+                    </span>
+                    {!isMuted && <span style={{ fontSize: '0.7rem', color: '#D4A72C' }}>{showHeaderMuteSubmenu ? '▾' : '▸'}</span>}
+                  </button>
+                  {showHeaderMuteSubmenu && !isMuted && (
+                    <div style={{ background: 'rgba(3, 10, 20, 0.9)', borderRadius: '8px', margin: '2px 6px', padding: '2px 0' }}>
+                      {[
+                        { label: '8 hours', value: '8 hours' },
+                        { label: '1 week', value: '1 week' },
+                        { label: 'Always', value: 'always' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className="gl-header-dropdown-item"
+                          style={{ minHeight: '32px', padding: '5px 12px 5px 34px', fontSize: '0.8rem' }}
+                          onClick={() => {
+                            setShowHeaderMuteSubmenu(false);
+                            setShowHeaderMenu(false);
+                            updateMuteChat(selectedUser._id, opt.value);
+                          }}
+                        >
+                          • {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Export Chat */}
+                <button
+                  type="button"
+                  id="header-menu-export-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    handleExportChat();
+                  }}
+                >
+                  <span className="icon">⬇️</span>
+                  <span>Export chat</span>
+                </button>
+
+                {/* Close Chat */}
+                <button
+                  type="button"
+                  id="header-menu-close-chat-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    setSelectedUser(null);
+                  }}
+                >
+                  <span className="icon">✖️</span>
+                  <span>Close chat</span>
+                </button>
+
+                <div style={{ height: '1px', background: 'rgba(212, 167, 44, 0.25)', margin: '4px 0' }} />
+
+                {/* Clear Chat */}
+                <button
+                  type="button"
+                  id="header-menu-clear-chat-btn"
+                  className="gl-header-dropdown-item"
+                  style={{ minHeight: '38px', padding: '7px 12px', color: '#F5B041' }}
+                  onClick={() => {
+                    setShowHeaderMenu(false);
+                    setConfirmClearChat(true);
+                  }}
+                >
+                  <span className="icon">🧹</span>
+                  <span>Clear chat</span>
+                </button>
+
+                {/* Block & Report actions for 1-to-1 chats */}
+                {!selectedUser.isGroup && (
+                  <>
+                    {isBlockedByMe ? (
+                      <button
+                        type="button"
+                        id="header-unblock-pirate-btn"
+                        className="gl-header-dropdown-item"
+                        style={{ minHeight: '38px', padding: '7px 12px', color: '#68D391' }}
+                        onClick={() => {
+                          setShowHeaderMenu(false);
+                          unblockUser(selectedUser._id);
+                        }}
+                      >
+                        <span className="icon">🔓</span>
+                        <span>Unblock Pirate</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        id="header-block-pirate-btn"
+                        className="gl-header-dropdown-item"
+                        onClick={() => {
+                          setShowHeaderMenu(false);
+                          setConfirmBlockUser(selectedUser);
+                        }}
+                        style={{ minHeight: '38px', padding: '7px 12px', color: '#E74C3C' }}
+                      >
+                        <span className="icon">🚫</span>
+                        <span>Block Pirate</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      id="header-report-pirate-btn"
+                      className="gl-header-dropdown-item"
+                      style={{ minHeight: '38px', padding: '7px 12px' }}
+                      onClick={() => {
+                        setShowHeaderMenu(false);
+                        setReportTarget({ targetUser: selectedUser, messageId: null });
+                      }}
+                    >
+                      <span className="icon">📜</span>
+                      <span>Report Pirate</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -2097,6 +2409,140 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
               <line x1="6" y1="6" x2="18" y2="18" />
             </svg>
           </button>
+        </div>
+      )}
+
+      {/* ── Pinned Message Banner ── */}
+      {activePinnedMsg && (
+        <div
+          id="pinned-message-banner"
+          role="button"
+          tabIndex={0}
+          onClick={() => handleScrollToMessage(activePinnedMsg._id)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              handleScrollToMessage(activePinnedMsg._id);
+            }
+          }}
+          title="Click to jump to pinned message"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '10px',
+            padding: '8px 14px',
+            background: 'linear-gradient(135deg, rgba(14, 30, 49, 0.96), rgba(6, 17, 31, 0.96))',
+            borderBottom: '1px solid rgba(212, 167, 44, 0.35)',
+            boxShadow: '0 4px 12px rgba(0, 0, 0, 0.35)',
+            cursor: 'pointer',
+            position: 'relative',
+            zIndex: 20,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+            <span
+              aria-hidden="true"
+              style={{
+                fontSize: '0.95rem',
+                flexShrink: 0,
+                filter: 'drop-shadow(0 0 4px rgba(212, 167, 44, 0.45))',
+              }}
+            >
+              📌
+            </span>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span
+                  style={{
+                    fontSize: '0.68rem',
+                    fontWeight: 700,
+                    color: '#F2D477',
+                    letterSpacing: '0.06em',
+                    textTransform: 'uppercase',
+                  }}
+                >
+                  {currentPinnedMessages.length > 1
+                    ? `Pinned Message (${safePinIndex + 1}/${currentPinnedMessages.length})`
+                    : 'Pinned Message'}
+                </span>
+                {(activePinnedMsg.senderId === authUser?._id || activePinnedMsg.senderId?._id === authUser?._id || activePinnedMsg.senderName) && (
+                  <span style={{ fontSize: '0.7rem', color: '#D6BD86', opacity: 0.9 }}>
+                    • {(activePinnedMsg.senderId === authUser?._id || activePinnedMsg.senderId?._id === authUser?._id)
+                      ? 'You'
+                      : (activePinnedMsg.senderName || selectedUser?.fullName || 'Pirate')}
+                  </span>
+                )}
+              </div>
+              <p
+                style={{
+                  margin: '1px 0 0',
+                  fontSize: '0.8rem',
+                  color: '#FFF7E6',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {getPinnedSnippet(activePinnedMsg)}
+              </p>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+            {currentPinnedMessages.length > 1 && (
+              <button
+                type="button"
+                id="pinned-msg-cycle-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const nextIdx = (safePinIndex + 1) % currentPinnedMessages.length;
+                  setActivePinIndex(nextIdx);
+                  const nextMsg = currentPinnedMessages[nextIdx];
+                  if (nextMsg?._id) handleScrollToMessage(nextMsg._id);
+                }}
+                title="Next pinned message"
+                aria-label="Next pinned message"
+                style={{
+                  background: 'rgba(212, 167, 44, 0.15)',
+                  border: '1px solid rgba(212, 167, 44, 0.4)',
+                  color: '#F2D477',
+                  borderRadius: '6px',
+                  padding: '3px 8px',
+                  fontSize: '0.72rem',
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                Next ▾
+              </button>
+            )}
+            <button
+              type="button"
+              id="pinned-msg-unpin-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                unpinMessage(activePinnedMsg._id);
+              }}
+              title="Unpin message"
+              aria-label="Unpin message"
+              style={{
+                background: 'rgba(255, 255, 255, 0.08)',
+                border: '1px solid rgba(212, 167, 44, 0.3)',
+                color: '#D6BD86',
+                borderRadius: '6px',
+                width: '24px',
+                height: '24px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: '0.78rem',
+                cursor: 'pointer',
+              }}
+            >
+              ✕
+            </button>
+          </div>
         </div>
       )}
 
@@ -2193,13 +2639,24 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
             : (msg.status === 'seen' || Boolean(msg.seen));
 
           const isDelivered = isSeen || (msg.status === 'delivered');
-          const isCrewSystemMsg = Boolean(
-            msg.crewId && (
-              msg.isSystem ||
-              msg.senderRole === 'System' ||
-              (msg.text && msg.text.includes("assembled!") && msg.text.includes("Let's set sail!"))
-            )
+          const isSystemMsg = Boolean(
+            msg.isSystem ||
+            msg.senderRole === 'System' ||
+            (msg.text && msg.text.includes("assembled!") && msg.text.includes("Let's set sail!"))
           );
+          const isCrewSystemMsg = Boolean(msg.crewId && isSystemMsg);
+          const paperMeta = getPaperBubbleMeta(msg._id || msg.tempId || index);
+          const paperDirectionClass = isSystemMsg ? 'paper--system' : (isMine ? 'paper--sent' : 'paper--received');
+          const paperClasses = `paper ${paperDirectionClass} paper-edge-${paperMeta.edgeVariant}`;
+          const paperStyleVars = {
+            '--paper-x': paperMeta.x,
+            '--paper-y': paperMeta.y,
+            '--paper-flip': paperMeta.flip,
+          };
+          const shadowWrapClasses = `paper-shadow-wrap ${isSystemMsg ? 'paper-shadow-system' : (isMine ? 'paper-shadow-outgoing' : 'paper-shadow-incoming')} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`;
+          const shadowWrapStyle = {
+            transform: isSystemMsg ? 'none' : `rotate(${paperMeta.rotation})`,
+          };
 
           return (
             <React.Fragment key={msg._id || index}>
@@ -2213,12 +2670,12 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                   display: 'flex',
                   alignItems: 'flex-end',
                   gap: '8px',
-                  justifyContent: isMine ? 'flex-end' : 'flex-start',
+                  justifyContent: isSystemMsg ? 'center' : (isMine ? 'flex-end' : 'flex-start'),
                   marginBottom: '2px',
                 }}
               >
-              {/* Avatar (incoming) */}
-              {!isMine && (
+              {/* Avatar (incoming, hidden for centered system notes) */}
+              {!isMine && !isSystemMsg && (
                 <img
                   src={senderPic}
                   alt=""
@@ -2236,7 +2693,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
 
               {/* Message bubble wrapper */}
               <div
-                className={`msg-wrapper ${isMine ? 'msg-wrapper-outgoing' : 'msg-wrapper-incoming'} ${inChatSearchResults.length > 0 && inChatSearchResults[inChatSearchIndex]?._id === msg._id ? 'gl-msg-active-match' : ''}`}
+                className={`msg-wrapper ${isSystemMsg ? 'msg-wrapper-system' : (isMine ? 'msg-wrapper-outgoing' : 'msg-wrapper-incoming')} ${inChatSearchResults.length > 0 && inChatSearchResults[inChatSearchIndex]?._id === msg._id ? 'gl-msg-active-match' : ''}`}
                 id={`msg-${msg._id}`}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -2344,6 +2801,22 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                           <span className="msg-action-text">{msg.isStarred ? 'Unstar' : 'Star'}</span>
                         </button>
                       )}
+                      {!isCrewSystemMsg && !msg.isDeletedForAll && (
+                        <button
+                          type="button"
+                          id={`msg-pin-btn-${msg._id}`}
+                          className="msg-action-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleTogglePin(msg);
+                            setActiveMenuMsgId(null);
+                          }}
+                          title={msg.isPinned ? "Unpin message" : "Pin message"}
+                        >
+                          <span className="msg-action-icon">📌</span>
+                          <span className="msg-action-text">{msg.isPinned ? 'Unpin' : 'Pin'}</span>
+                        </button>
+                      )}
                       {isMine && !isCrewSystemMsg && !msg.isDeletedForAll && (
                         <button
                           type="button"
@@ -2413,7 +2886,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
 
                 <div style={{ width: '100%' }}>
                   {/* Sender Name & Captain / Crewmate Badge for Group chat */}
-                  {selectedUser.isGroup && !isMine && (
+                  {selectedUser.isGroup && !isMine && !isSystemMsg && (
                     <div style={{
                       display: 'flex',
                       alignItems: 'center',
@@ -2450,7 +2923,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                     </div>
                   )}
 
-                  {selectedUser.isGroup && isMine && msg.senderRole === 'Captain' && (
+                  {selectedUser.isGroup && isMine && !isSystemMsg && msg.senderRole === 'Captain' && (
                     <div style={{
                       display: 'flex',
                       alignItems: 'center',
@@ -2496,35 +2969,31 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                   )}
 
                   {msg.isDeletedForAll ? (
-                    <div
-                      className={`msg-bubble msg-bubble-deleted ${isMine ? 'msg-outgoing' : 'msg-incoming'}`}
-                      style={{
-                        padding: '8px 12px',
-                        fontStyle: 'italic',
-                        color: '#BDB9AF',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        background: isMine ? 'rgba(18, 38, 60, 0.75)' : 'rgba(10, 24, 40, 0.85)',
-                        border: '1px dashed rgba(212, 167, 44, 0.4)',
-                        borderRadius: '8px',
-                      }}
-                    >
-                      <span style={{ fontSize: '0.88rem' }} aria-hidden="true">🌊</span>
-                      <span style={{ fontSize: '0.83rem', color: '#D6BD86' }}>This message was lost at sea</span>
-                      <span className="msg-meta-row" style={{ marginLeft: '4px' }}>
-                        <span className="msg-time-label">{formatMessageTime(msg.createdAt)}</span>
-                      </span>
+                    <div className={shadowWrapClasses} style={shadowWrapStyle}>
+                      <div
+                        className={`msg-bubble msg-bubble-deleted ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${paperClasses}`}
+                        style={{
+                          ...paperStyleVars,
+                          padding: '11px 18px',
+                          fontStyle: 'italic',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                        }}
+                      >
+                        <span style={{ fontSize: '0.88rem' }} aria-hidden="true">🌊</span>
+                        <span style={{ fontSize: '0.83rem' }}>This message was lost at sea</span>
+                        <span className="msg-meta-row" style={{ marginLeft: '4px' }}>
+                          <span className="msg-time-label">{formatMessageTime(msg.createdAt)}</span>
+                        </span>
+                      </div>
                     </div>
                   ) : (msg.messageType === 'image' || (!msg.messageType && msg.image)) ? (
-                    <div
-                      className={`msg-bubble msg-bubble-media ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
-                      style={{ padding: '6px', flexDirection: 'column', gap: '4px' }}
-                    >
-                      <span className="msg-corner-tab tl" aria-hidden="true" />
-                      <span className="msg-corner-tab tr" aria-hidden="true" />
-                      <span className="msg-corner-tab bl" aria-hidden="true" />
-                      <span className="msg-corner-tab br" aria-hidden="true" />
+                    <div className={shadowWrapClasses} style={shadowWrapStyle}>
+                      <div
+                        className={`msg-bubble msg-bubble-media ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${paperClasses}`}
+                        style={{ ...paperStyleVars, padding: '12px 16px 10px 16px', flexDirection: 'column', gap: '6px' }}
+                      >
 
                       {/* Status Reply Quote Block */}
                       {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
@@ -2583,6 +3052,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                       )}
 
                       <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end', padding: '2px 4px 0' }}>
+                        {msg.isPinned && <span className="msg-pin-badge" title="Pinned message" style={{ color: '#F2D477', marginRight: '4px', fontSize: '0.8em' }}>📌</span>}
                         {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
                         <span className="msg-time-label">
                           {formatMessageTime(msg.createdAt)}
@@ -2600,15 +3070,13 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                         )}
                       </div>
                     </div>
+                    </div>
                   ) : msg.messageType === 'video' ? (
-                    <div
-                      className={`msg-bubble msg-bubble-video ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
-                      style={{ padding: '6px', flexDirection: 'column', gap: '4px' }}
-                    >
-                      <span className="msg-corner-tab tl" aria-hidden="true" />
-                      <span className="msg-corner-tab tr" aria-hidden="true" />
-                      <span className="msg-corner-tab bl" aria-hidden="true" />
-                      <span className="msg-corner-tab br" aria-hidden="true" />
+                    <div className={shadowWrapClasses} style={shadowWrapStyle}>
+                      <div
+                        className={`msg-bubble msg-bubble-video ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${paperClasses}`}
+                        style={{ ...paperStyleVars, padding: '12px 16px 10px 16px', flexDirection: 'column', gap: '6px' }}
+                      >
 
                       {/* Status Reply Quote Block */}
                       {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
@@ -2661,6 +3129,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                       )}
 
                       <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end', padding: '2px 4px 0' }}>
+                        {msg.isPinned && <span className="msg-pin-badge" title="Pinned message" style={{ color: '#F2D477', marginRight: '4px', fontSize: '0.8em' }}>📌</span>}
                         {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
                         <span className="msg-time-label">
                           {formatMessageTime(msg.createdAt)}
@@ -2678,15 +3147,13 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                         )}
                       </div>
                     </div>
+                    </div>
                   ) : msg.messageType === 'document' ? (
-                    <div
-                      className={`msg-bubble msg-bubble-doc ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
-                      style={{ padding: '8px 10px', flexDirection: 'column', gap: '6px' }}
-                    >
-                      <span className="msg-corner-tab tl" aria-hidden="true" />
-                      <span className="msg-corner-tab tr" aria-hidden="true" />
-                      <span className="msg-corner-tab bl" aria-hidden="true" />
-                      <span className="msg-corner-tab br" aria-hidden="true" />
+                    <div className={shadowWrapClasses} style={shadowWrapStyle}>
+                      <div
+                        className={`msg-bubble msg-bubble-doc ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${paperClasses}`}
+                        style={{ ...paperStyleVars, padding: '12px 18px 10px 18px', flexDirection: 'column', gap: '6px' }}
+                      >
 
                       {/* Status Reply Quote Block */}
                       {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
@@ -2751,6 +3218,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                       )}
 
                       <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end', padding: '2px 4px 0' }}>
+                        {msg.isPinned && <span className="msg-pin-badge" title="Pinned message" style={{ color: '#F2D477', marginRight: '4px', fontSize: '0.8em' }}>📌</span>}
                         {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
                         <span className="msg-time-label">
                           {formatMessageTime(msg.createdAt)}
@@ -2768,15 +3236,13 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                         )}
                       </div>
                     </div>
+                    </div>
                   ) : msg.messageType === 'audio' ? (
-                    <div
-                      className={`msg-bubble msg-bubble-audio ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
-                      style={{ padding: '8px 10px', flexDirection: 'column', gap: '6px' }}
-                    >
-                      <span className="msg-corner-tab tl" aria-hidden="true" />
-                      <span className="msg-corner-tab tr" aria-hidden="true" />
-                      <span className="msg-corner-tab bl" aria-hidden="true" />
-                      <span className="msg-corner-tab br" aria-hidden="true" />
+                    <div className={shadowWrapClasses} style={shadowWrapStyle}>
+                      <div
+                        className={`msg-bubble msg-bubble-audio ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${paperClasses}`}
+                        style={{ ...paperStyleVars, padding: '12px 18px 10px 18px', flexDirection: 'column', gap: '6px' }}
+                      >
 
                       {/* Status Reply Quote Block */}
                       {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
@@ -2815,6 +3281,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                       />
 
                       <div className="msg-meta-row" style={{ width: '100%', justifyContent: 'flex-end', padding: '2px 4px 0' }}>
+                        {msg.isPinned && <span className="msg-pin-badge" title="Pinned message" style={{ color: '#F2D477', marginRight: '4px', fontSize: '0.8em' }}>📌</span>}
                         {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
                         <span className="msg-time-label">
                           {formatMessageTime(msg.createdAt)}
@@ -2828,6 +3295,7 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                           </span>
                         )}
                       </div>
+                    </div>
                     </div>
                   ) : (() => {
                     const emojiMeta = (!msg.messageType || msg.messageType === 'text') && !msg.image && !msg.mediaUrl
@@ -2894,7 +3362,8 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
 
                           {/* Subtle Meta Row */}
                           <div className="emoji-meta-row">
-                            {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
+                            {msg.isPinned && <span className="msg-pin-badge" title="Pinned message" style={{ color: '#F2D477', marginRight: '4px', fontSize: '0.8em' }}>📌</span>}
+                        {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
                             <span className="msg-time-label">
                               {formatMessageTime(msg.createdAt)}
                               {msg.editedAt && (
@@ -2915,63 +3384,61 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
                     }
 
                     return (
-                      <div
-                        className={`msg-bubble ${isMine ? 'msg-outgoing' : 'msg-incoming'} ${highlightedMsgId === msg._id ? 'msg-bubble-highlighted' : ''}`}
-                        role="article"
-                        aria-label={`${isMine ? 'You' : (selectedUser.isGroup ? (msg.senderName || 'Pirate') : selectedUser.fullName)}: ${msg.text}`}
-                      >
-                        {/* 4 Curled Corner Tabs on Parchment Paper */}
-                        <span className="msg-corner-tab tl" aria-hidden="true" />
-                        <span className="msg-corner-tab tr" aria-hidden="true" />
-                        <span className="msg-corner-tab bl" aria-hidden="true" />
-                        <span className="msg-corner-tab br" aria-hidden="true" />
+                      <div className={shadowWrapClasses} style={shadowWrapStyle}>
+                        <div
+                          className={`msg-bubble ${isSystemMsg ? '' : (isMine ? 'msg-outgoing' : 'msg-incoming')} ${paperClasses}`}
+                          style={paperStyleVars}
+                          role="article"
+                          aria-label={`${isSystemMsg ? 'System' : (isMine ? 'You' : (selectedUser.isGroup ? (msg.senderName || 'Pirate') : selectedUser.fullName))}: ${msg.text}`}
+                        >
+                          {/* Status Reply Quote Block */}
+                          {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
 
-                        {/* Status Reply Quote Block */}
-                        {Boolean(msg.statusReply && msg.statusReply.statusId) && renderStatusReplyQuote(msg.statusReply)}
+                          {/* Quoted Reply Block */}
+                          {msg.replyTo && (
+                            <div
+                              className="msg-quote-box"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleScrollToMessage(msg.replyTo);
+                              }}
+                              role="button"
+                              tabIndex={0}
+                              title="Click to jump to quoted message"
+                            >
+                              <span className="msg-quote-sender">
+                                {typeof msg.replyTo === 'object' && msg.replyTo.senderName
+                                  ? (msg.replyTo.senderId === authUser?._id || msg.replyTo.senderId?._id === authUser?._id ? 'You' : msg.replyTo.senderName)
+                                  : (typeof msg.replyTo === 'object' && msg.replyTo.senderId?.fullName
+                                      ? (msg.replyTo.senderId._id === authUser?._id ? 'You' : msg.replyTo.senderId.fullName)
+                                      : (typeof msg.replyTo === 'object' && msg.replyTo.senderId === authUser?._id ? 'You' : (selectedUser.isGroup ? 'Pirate' : selectedUser.fullName)))}
+                              </span>
+                              <span className="msg-quote-text">
+                                {renderQuoteSnippet(msg.replyTo)}
+                              </span>
+                            </div>
+                          )}
 
-                        {/* Quoted Reply Block */}
-                        {msg.replyTo && (
-                          <div
-                            className="msg-quote-box"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleScrollToMessage(msg.replyTo);
-                            }}
-                            role="button"
-                            tabIndex={0}
-                            title="Click to jump to quoted message"
-                          >
-                            <span className="msg-quote-sender">
-                              {typeof msg.replyTo === 'object' && msg.replyTo.senderName
-                                ? (msg.replyTo.senderId === authUser?._id || msg.replyTo.senderId?._id === authUser?._id ? 'You' : msg.replyTo.senderName)
-                                : (typeof msg.replyTo === 'object' && msg.replyTo.senderId?.fullName
-                                    ? (msg.replyTo.senderId._id === authUser?._id ? 'You' : msg.replyTo.senderId.fullName)
-                                    : (typeof msg.replyTo === 'object' && msg.replyTo.senderId === authUser?._id ? 'You' : (selectedUser.isGroup ? 'Pirate' : selectedUser.fullName)))}
+                          <span className="msg-text-content">{renderMessageContent(msg)}</span>
+                          <span className="msg-meta-row">
+                            {msg.isPinned && <span className="msg-pin-badge" title="Pinned message" style={{ color: '#F2D477', marginRight: '4px', fontSize: '0.8em' }}>📌</span>}
+                            {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
+                            <span className="msg-time-label">
+                              {formatMessageTime(msg.createdAt)}
+                              {msg.editedAt && (
+                                <span className="msg-edited-tag" title={`Edited ${formatMessageTime(msg.editedAt)}`}> edited</span>
+                              )}
                             </span>
-                            <span className="msg-quote-text">
-                              {renderQuoteSnippet(msg.replyTo)}
-                            </span>
-                          </div>
-                        )}
-
-                        <span className="msg-text-content">{renderMessageContent(msg)}</span>
-                        <span className="msg-meta-row">
-                          {msg.isStarred && <span className="msg-gold-star" title="Starred by you" style={{ color: '#FFD700', marginRight: '4px', fontSize: '0.85em', textShadow: '0 0 3px rgba(255,215,0,0.5)' }}>★</span>}
-                          <span className="msg-time-label">
-                            {formatMessageTime(msg.createdAt)}
-                            {msg.editedAt && (
-                              <span className="msg-edited-tag" title={`Edited ${formatMessageTime(msg.editedAt)}`}> edited</span>
+                            {isMine && !isSystemMsg && (
+                              <span
+                                className={`msg-checks-label ${isSeen ? 'seen' : isDelivered ? 'delivered' : 'sent'}`}
+                                title={isSeen ? 'Seen' : isDelivered ? 'Delivered' : 'Sent (User Offline)'}
+                              >
+                                {isDelivered ? '✓✓' : '✓'}
+                              </span>
                             )}
                           </span>
-                          {isMine && (
-                            <span
-                              className={`msg-checks-label ${isSeen ? 'seen' : isDelivered ? 'delivered' : 'sent'}`}
-                              title={isSeen ? 'Seen' : isDelivered ? 'Delivered' : 'Sent (User Offline)'}
-                            >
-                              {isDelivered ? '✓✓' : '✓'}
-                            </span>
-                          )}
-                        </span>
+                        </div>
                       </div>
                     );
                   })()}
@@ -4148,6 +4615,243 @@ const ChatContainer = ({ onToggleRightSidebar, isRightSidebarOpen, onBack }) => 
           messageId={reportTarget?.messageId}
         />
       </Suspense>
+
+      {/* ── Starred Messages Modal ── */}
+      <Suspense fallback={null}>
+        <StarredMessagesModal
+          isOpen={showStarredModal}
+          onClose={() => setShowStarredModal(false)}
+          filterChatId={selectedUser?._id}
+        />
+      </Suspense>
+
+      {/* ── Disappearing Messages Modal ── */}
+      <Suspense fallback={null}>
+        <DisappearingMessagesModal
+          isOpen={showDisappearingModal}
+          onClose={() => setShowDisappearingModal(false)}
+          chat={selectedUser}
+        />
+      </Suspense>
+
+      {/* ── Chat Theme Picker Modal ── */}
+      {showThemeModal && createPortal(
+        <div
+          className="gl-modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowThemeModal(false);
+          }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="gl-modal-card" style={{ maxWidth: '720px', width: '94vw', maxHeight: '86vh' }}>
+            <div className="gl-modal-header">
+              <div>
+                <h3 className="gl-modal-title" style={{ fontSize: '1.05rem' }}>
+                  <span>🎨</span>
+                  <span>GRAND LINE CHAT WALLPAPERS</span>
+                </h3>
+                <p style={{ margin: '3px 0 0', fontSize: '0.74rem', color: '#D6BD86' }}>
+                  Select a wallpaper for your chat with <strong style={{ color: '#F2D477' }}>{selectedUser?.fullName}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                className="gl-modal-close"
+                onClick={() => setShowThemeModal(false)}
+                aria-label="Close modal"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="gl-modal-body" style={{ gap: '12px', maxHeight: '70vh', overflowY: 'auto' }}>
+              <input
+                type="text"
+                className="gl-modal-input"
+                placeholder="Search wallpapers..."
+                value={themeSearch}
+                onChange={(e) => setThemeSearch(e.target.value)}
+              />
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '10px' }}>
+                {PRESET_THEMES.filter(t => !themeSearch || t.name.toLowerCase().includes(themeSearch.toLowerCase())).map((theme) => {
+                  const currentUrl = chatThemes?.[selectedUser?._id] || defaultChatTheme;
+                  const isActive = currentUrl === theme.url;
+                  return (
+                    <button
+                      key={theme.id}
+                      type="button"
+                      onClick={() => {
+                        setChatTheme(selectedUser._id, theme.url);
+                        toast.success(`Theme set to "${theme.name}"`, { icon: '🎨' });
+                        setShowThemeModal(false);
+                      }}
+                      style={{
+                        borderRadius: '10px',
+                        overflow: 'hidden',
+                        border: isActive ? '2px solid #F2D477' : '1px solid rgba(212,167,44,0.3)',
+                        background: '#061426',
+                        padding: 0,
+                        cursor: 'pointer',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <div
+                        style={{
+                          height: '86px',
+                          width: '100%',
+                          backgroundImage: `url('${theme.preview || theme.url}')`,
+                          backgroundSize: 'cover',
+                          backgroundPosition: 'center',
+                        }}
+                      />
+                      <div style={{ padding: '6px 8px', fontSize: '0.72rem', fontWeight: 700, color: isActive ? '#F2D477' : '#FFF7E6', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {isActive ? '✓ ' : ''}{theme.name}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── Lock / Unlock Chat 4-Digit PIN Modal ── */}
+      {headerPinModalMode && createPortal(
+        <div
+          className="gl-modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isHeaderPinSubmitting) setHeaderPinModalMode(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="gl-modal-card" style={{ maxWidth: '360px' }}>
+            <div className="gl-modal-header">
+              <h3 className="gl-modal-title" style={{ fontSize: '1rem' }}>
+                {headerPinModalMode === 'lock' ? '🔒 LOCK CHAT' : '🔓 UNLOCK CHAT'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => !isHeaderPinSubmitting && setHeaderPinModalMode(null)}
+                style={{ background: 'none', border: 'none', color: '#D6BD86', fontSize: '1.1rem', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!/^\d{4}$/.test(headerPinInput.trim())) {
+                  setHeaderPinError('Enter a 4-digit numeric PIN');
+                  return;
+                }
+                setIsHeaderPinSubmitting(true);
+                setHeaderPinError('');
+                try {
+                  const res = await updateChatAction(selectedUser._id, headerPinModalMode, { pin: headerPinInput.trim() });
+                  if (res?.success) setHeaderPinModalMode(null);
+                  else setHeaderPinError(res?.message || 'Failed');
+                } finally {
+                  setIsHeaderPinSubmitting(false);
+                }
+              }}
+              style={{ padding: '16px 20px', display: 'flex', flexDirection: 'column', gap: '12px' }}
+            >
+              <p style={{ margin: 0, fontSize: '0.82rem', color: '#D6BD86', lineHeight: 1.4 }}>
+                {headerPinModalMode === 'lock'
+                  ? `Set a 4-digit PIN to lock "${selectedUser?.fullName}".`
+                  : `Enter your 4-digit PIN to unlock "${selectedUser?.fullName}".`}
+              </p>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={4}
+                value={headerPinInput}
+                onChange={(e) => setHeaderPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                placeholder="••••"
+                autoFocus
+                className="gl-modal-input"
+                style={{ textAlign: 'center', fontSize: '1.3rem', letterSpacing: '0.45em', fontWeight: 700 }}
+              />
+              {headerPinError && (
+                <p style={{ margin: 0, fontSize: '0.76rem', color: '#FF6B6B', textAlign: 'center' }}>{headerPinError}</p>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' }}>
+                <button
+                  type="button"
+                  disabled={isHeaderPinSubmitting}
+                  onClick={() => setHeaderPinModalMode(null)}
+                  style={{ padding: '8px 14px', borderRadius: '8px', border: '1px solid rgba(212,167,44,0.35)', background: 'transparent', color: '#D6BD86', cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isHeaderPinSubmitting || headerPinInput.length !== 4}
+                  style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#D4A72C', color: '#061426', fontWeight: 700, cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  {isHeaderPinSubmitting ? 'Checking...' : (headerPinModalMode === 'lock' ? 'Lock Chat' : 'Unlock')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* ── Clear Chat Confirmation Modal ── */}
+      {confirmClearChat && createPortal(
+        <div
+          className="gl-modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setConfirmClearChat(false);
+          }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="gl-modal-card" style={{ maxWidth: '380px' }}>
+            <div className="gl-modal-header">
+              <h3 className="gl-modal-title" style={{ fontSize: '1rem' }}>🧹 CLEAR CHAT</h3>
+              <button
+                type="button"
+                onClick={() => setConfirmClearChat(false)}
+                style={{ background: 'none', border: 'none', color: '#D6BD86', fontSize: '1.1rem', cursor: 'pointer' }}
+              >
+                ✕
+              </button>
+            </div>
+            <div style={{ padding: '16px 20px' }}>
+              <p style={{ margin: '0 0 16px', fontSize: '0.84rem', color: '#FFF7E6', lineHeight: 1.45 }}>
+                Clear all messages in <strong>{selectedUser?.fullName}</strong> for you?
+              </p>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearChat(false)}
+                  style={{ padding: '8px 14px', borderRadius: '8px', border: '1px solid rgba(212,167,44,0.35)', background: 'transparent', color: '#D6BD86', cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setConfirmClearChat(false);
+                    await updateChatAction(selectedUser._id, 'clear');
+                  }}
+                  style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#E67E22', color: '#FFF', fontWeight: 700, cursor: 'pointer', fontSize: '0.8rem' }}
+                >
+                  Clear Chat
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
     </div>
   );
 };

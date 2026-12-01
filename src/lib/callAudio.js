@@ -1,9 +1,12 @@
-// ── Den Den Mushi Web Audio Synthesizer (Zero dependencies, 100% reliable) ──
+// ── Den Den Mushi Audio Engine (MP3 ringtone + Web Audio synthesizer fallback) ──
+import opSnailCallRingtone from '../assets/op_snail_call.mp3';
 
 class CallAudioEngine {
   constructor() {
     this.audioCtx = null;
     this.ringInterval = null;
+    this.ringtoneAudio = null;
+    this.unlockCleanup = null;
     this.isPlaying = false;
   }
 
@@ -20,12 +23,17 @@ class CallAudioEngine {
     return this.audioCtx;
   }
 
-  // Play authentic Den Den Mushi "puru-puru-puru" ringing pattern
-  startIncomingRingtone() {
-    this.stopAll();
+  clearUnlockListener() {
+    if (this.unlockCleanup) {
+      this.unlockCleanup();
+      this.unlockCleanup = null;
+    }
+  }
+
+  // Synthesized Den Den Mushi "puru-puru-puru" fallback if MP3 fails to load
+  startSynthIncomingFallback() {
     const ctx = this.getAudioContext();
-    if (!ctx) return;
-    this.isPlaying = true;
+    if (!ctx || !this.isPlaying) return;
 
     const playPuruCycle = () => {
       if (!this.isPlaying) return;
@@ -74,6 +82,52 @@ class CallAudioEngine {
     this.ringInterval = setInterval(() => {
       if (this.isPlaying) playPuruCycle();
     }, 2400);
+  }
+
+  // Play Den Den Mushi MP3 ringtone when call is ringing
+  startIncomingRingtone() {
+    this.stopAll();
+    this.isPlaying = true;
+
+    try {
+      const audio = new Audio(opSnailCallRingtone);
+      audio.loop = true;
+      audio.volume = 0.9;
+      this.ringtoneAudio = audio;
+
+      audio.onerror = () => {
+        if (this.isPlaying && this.ringtoneAudio === audio) {
+          this.ringtoneAudio = null;
+          this.startSynthIncomingFallback();
+        }
+      };
+
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err) => {
+          if (!this.isPlaying || this.ringtoneAudio !== audio) return;
+          // If blocked by browser autoplay policy, retry as soon as user interacts
+          if (err?.name === 'NotAllowedError') {
+            const retryOnGesture = () => {
+              this.clearUnlockListener();
+              if (this.isPlaying && this.ringtoneAudio === audio) {
+                audio.play().catch(() => {});
+              }
+            };
+            window.addEventListener('pointerdown', retryOnGesture, { once: true });
+            window.addEventListener('keydown', retryOnGesture, { once: true });
+            this.unlockCleanup = () => {
+              window.removeEventListener('pointerdown', retryOnGesture);
+              window.removeEventListener('keydown', retryOnGesture);
+            };
+          } else {
+            this.startSynthIncomingFallback();
+          }
+        });
+      }
+    } catch {
+      this.startSynthIncomingFallback();
+    }
   }
 
   // Play outgoing ringing tone for the caller (standard nautical chime)
@@ -138,6 +192,16 @@ class CallAudioEngine {
 
   stopAll() {
     this.isPlaying = false;
+    this.clearUnlockListener();
+    if (this.ringtoneAudio) {
+      try {
+        this.ringtoneAudio.pause();
+        this.ringtoneAudio.currentTime = 0;
+      } catch {
+        // Ignore audio reset errors
+      }
+      this.ringtoneAudio = null;
+    }
     if (this.ringInterval) {
       clearInterval(this.ringInterval);
       this.ringInterval = null;

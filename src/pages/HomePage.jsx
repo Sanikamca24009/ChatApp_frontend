@@ -39,12 +39,7 @@ const HomePage = () => {
     }
   });
 
-  const [showRightSidebar, setShowRightSidebar] = useState(() => {
-    if (typeof window !== 'undefined') {
-      return window.innerWidth > 1100;
-    }
-    return true;
-  });
+  const [showRightSidebar, setShowRightSidebar] = useState(false);
 
   const [isResizingLeft, setIsResizingLeft] = useState(false);
   const [isResizingRight, setIsResizingRight] = useState(false);

@@ -64,6 +64,7 @@ export const CallProvider = ({ children }) => {
 
   // Clean up media streams and WebRTC peer connection
   const cleanupCall = useCallback(() => {
+    callAudio.stopAll();
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => track.stop());
       localStreamRef.current = null;
@@ -386,6 +387,7 @@ export const CallProvider = ({ children }) => {
     });
 
     return () => {
+      callAudio.stopAll();
       socket.off("incomingCall");
       socket.off("callAccepted");
       socket.off("webrtcSignal");
